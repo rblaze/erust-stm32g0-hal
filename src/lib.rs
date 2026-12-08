@@ -1,6 +1,12 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+#[cfg(not(any(feature = "stm32g071", feature = "stm32g0b1")))]
+compile_error!("Select an MCU feature: `stm32g071` or `stm32g0b1`.");
+
+#[cfg(all(feature = "stm32g071", feature = "stm32g0b1"))]
+compile_error!("Features `stm32g071` and `stm32g0b1` are mutually exclusive.");
+
 pub mod adc;
 pub mod exti;
 pub mod gpio;
@@ -12,7 +18,7 @@ pub mod timer;
 #[cfg(feature = "stm32g0b1")]
 pub mod usb;
 
-#[cfg(feature = "stm32g071")]
+#[cfg(all(feature = "stm32g071", not(feature = "stm32g0b1")))]
 pub use stm32g0::stm32g071 as pac;
 
 #[cfg(feature = "stm32g0b1")]
