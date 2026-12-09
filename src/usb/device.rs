@@ -20,7 +20,7 @@ pub trait UsbExt {
     const MEMORY_SIZE: usize;
 
     /// Constrain the peripheral.
-    fn constrain(self, rcc: &Rcc) -> Bus<Self>
+    fn constrain(self, rcc: &mut Rcc) -> Bus<Self>
     where
         Self: Sized,
         Bus<Self>: UsbBus;
@@ -30,7 +30,7 @@ impl UsbExt for crate::pac::USB {
     const MEMORY_BASE: *const () = 0x4000_9800 as _;
     const MEMORY_SIZE: usize = 2048;
 
-    fn constrain(self, rcc: &Rcc) -> Bus<Self>
+    fn constrain(self, rcc: &mut Rcc) -> Bus<Self>
     where
         Self: Sized,
         Bus<Self>: UsbBus,

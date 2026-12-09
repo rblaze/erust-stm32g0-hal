@@ -1,30 +1,34 @@
-/// SYSCLK prescaler
+/// SYSCLK prescaler.
 pub use crate::pac::rcc::cr::HSIDIV as Prescaler;
 
-/// MCU clock configuration
+/// MCU clock configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub(super) hsisys_prescaler: Prescaler,
     pub(super) lsi_enabled: bool,
 }
 
-impl Config {
-    fn defaults() -> Self {
+impl Default for Config {
+    fn default() -> Self {
         Self {
             hsisys_prescaler: Prescaler::Div1,
-            lsi_enabled: true,
+            lsi_enabled: false,
         }
     }
+}
 
-    /// Use HSI as SYSCLK
+impl Config {
+    /// Selects `HSISYS` as `SYSCLK` with the given `HSI16` prescaler and leaves `LSI` disabled.
+    #[must_use]
     pub fn sysclk_hsi(prescaler: Prescaler) -> Self {
         Self {
             hsisys_prescaler: prescaler,
-            ..Self::defaults()
+            ..Self::default()
         }
     }
 
-    /// Enable LSI
+    /// Enables the `LSI` low-speed internal oscillator (`32 kHz`).
+    #[must_use]
     pub fn enable_lsi(self) -> Self {
         Self {
             lsi_enabled: true,

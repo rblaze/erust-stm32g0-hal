@@ -5,7 +5,7 @@ use crate::pac::adc::chselr1;
 use crate::rcc::{Rcc, ResetEnable};
 
 pub trait AdcExt {
-    fn constrain(self, rcc: &Rcc) -> Adc;
+    fn constrain(self, rcc: &mut Rcc) -> Adc;
 }
 
 #[derive(Debug)]
@@ -15,7 +15,7 @@ pub struct Adc {
 }
 
 impl AdcExt for ADC {
-    fn constrain(self, rcc: &Rcc) -> Adc {
+    fn constrain(self, rcc: &mut Rcc) -> Adc {
         ADC::enable(rcc);
         ADC::reset(rcc);
 

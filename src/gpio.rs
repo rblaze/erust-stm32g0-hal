@@ -15,7 +15,7 @@ pub trait GpioExt {
     type Parts;
 
     /// Splits the GPIO block into independent pins and registers
-    fn split(self, rcc: &Rcc) -> Self::Parts;
+    fn split(self, rcc: &mut Rcc) -> Self::Parts;
 }
 
 /// Trigger edge
@@ -124,7 +124,7 @@ macro_rules! gpio_common {
         impl GpioExt for $GPIO {
             type Parts = Parts;
 
-            fn split(self, rcc: &Rcc) -> Self::Parts {
+            fn split(self, rcc: &mut Rcc) -> Self::Parts {
                 $GPIO::enable(rcc);
                 $GPIO::reset(rcc);
 

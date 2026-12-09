@@ -68,7 +68,7 @@ macro_rules! low_power_timer {
                 clock: LptimClock,
                 prescaler: LptimPrescaler,
                 limit: u16,
-                rcc: &Rcc,
+                rcc: &mut Rcc,
             ) -> LptimCounter<$TIM, Enabled> {
                 // Configure timer clock.
                 $TIM::set_clock(clock, rcc);

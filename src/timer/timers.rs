@@ -52,7 +52,7 @@ macro_rules! common_timer {
         }
 
         impl Timer<$TIM> {
-            pub fn upcounter(self, prescaler: u16, limit: $REG, rcc: &Rcc) -> Counter<$TIM> {
+            pub fn upcounter(self, prescaler: u16, limit: $REG, rcc: &mut Rcc) -> Counter<$TIM> {
                 $TIM::enable(rcc);
                 $TIM::reset(rcc);
 
@@ -121,7 +121,7 @@ macro_rules! general_purpose_timer {
         common_timer!($TIM, $REG);
 
         impl Timer<$TIM> {
-            pub fn pwm(self, prescaler: u16, limit: $REG, rcc: &Rcc) -> Pwm<$TIM> {
+            pub fn pwm(self, prescaler: u16, limit: $REG, rcc: &mut Rcc) -> Pwm<$TIM> {
                 $TIM::enable(rcc);
                 $TIM::reset(rcc);
 
