@@ -1,30 +1,24 @@
+use crate::pac::PWR;
+use crate::rcc::{Rcc, ResetEnable};
+
 pub trait PwrExt {
-    fn constrain(self) -> Pwr;
+    /// Enables the `PWR` APB interface clock and returns the constrained peripheral.
+    ///
+    /// Does not reset `PWR` registers so active regulator scaling and backup-domain
+    /// settings remain intact.
+    fn constrain(self, rcc: &mut Rcc) -> Pwr;
 }
 
-impl PwrExt for crate::pac::PWR {
-    fn constrain(self) -> Pwr {
+impl PwrExt for PWR {
+    fn constrain(self, rcc: &mut Rcc) -> Pwr {
+        PWR::enable(rcc);
         Pwr { pwr: self }
     }
 }
 
-/// Constrained PWR device
+/// Constrained PWR peripheral.
 #[derive(Debug)]
 pub struct Pwr {
-    #[allow(unused)]
-    pwr: crate::pac::PWR,
-}
-
-impl Pwr {
-    /// Enable USB power supply
-    #[cfg(feature = "stm32g0b1")]
-    pub fn enable_usb(&self) {
-        self.pwr.cr2().modify(|_, w| w.usv().set_bit());
-    }
-
-    /// Disable USB power supply
-    #[cfg(feature = "stm32g0b1")]
-    pub fn disable_usb(&self) {
-        self.pwr.cr2().modify(|_, w| w.usv().clear_bit());
-    }
+    #[allow(dead_code)]
+    pwr: PWR,
 }
