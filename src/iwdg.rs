@@ -1,52 +1,71 @@
 use crate::pac::IWDG;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IwdgPrescaler {
-    Div4 = 0b000,
-    Div8 = 0b001,
-    Div16 = 0b010,
-    Div32 = 0b011,
-    Div64 = 0b100,
-    Div128 = 0b101,
-    Div256 = 0b110,
+/// Independent watchdog clock prescaler (`LSI` divider).
+pub use crate::pac::iwdg::pr::PR as IwdgPrescaler;
+
+/// Maximum 12-bit reload counter value accepted by `IWDG_RLR`.
+pub const MAX_RELOAD: u16 = 0x0FFF;
+
+/// Extension trait for constraining the `IWDG` peripheral.
+pub trait IwdgExt {
+    /// Wraps `IWDG` without starting the hardware countdown.
+    fn constrain(self) -> Iwdg;
 }
 
+impl IwdgExt for IWDG {
+    fn constrain(self) -> Iwdg {
+        Iwdg::new(self)
+    }
+}
+
+/// Independent watchdog driver.
 #[derive(Debug)]
 pub struct Iwdg {
     iwdg: IWDG,
 }
 
 impl Iwdg {
+    #[must_use]
     pub fn new(iwdg: IWDG) -> Self {
         Self { iwdg }
     }
 
-    /// Starts the watchdog with given prescaler and reload values.
-    /// reload is limited to 12 bits, max 0xFFF.
-    pub fn start(&self, prescaler: IwdgPrescaler, reload: u16) {
-        // Per RM0444 28.3.2
-        // Enable IWDG
+    /// Starts the watchdog with `prescaler` and a 12-bit `reload` count (`0..=0x0FFF`).
+    ///
+    /// Once started, hardware keeps the watchdog running until a system reset occurs
+    /// (RM0444 §28.3.1). Blocks until the `VDD` domain applies both `PR` and `RLR`
+    /// updates so entering a low-power mode immediately afterward is safe (RM0444 §28.4.4).
+    ///
+    /// # Panics
+    ///
+    /// Panics before arming the watchdog if `reload > MAX_RELOAD` (`0x0FFF`).
+    pub fn start(&mut self, prescaler: IwdgPrescaler, reload: u16) {
+        assert!(
+            reload <= MAX_RELOAD,
+            "IWDG reload value {reload:#x} exceeds 12-bit maximum ({MAX_RELOAD:#x})"
+        );
+
+        // RM0444 §28.3.2 non-windowed startup sequence.
         self.iwdg.kr().write(|w| w.key().start());
-        // Enable register access
         self.iwdg.kr().write(|w| w.key().unlock());
 
-        // Write the prescaler
         while self.iwdg.sr().read().pvu().bit_is_set() {}
-        self.iwdg.pr().write(|w| w.pr().set(prescaler as u8));
+        self.iwdg.pr().write(|w| w.pr().variant(prescaler));
 
-        // Write the reload register
         while self.iwdg.sr().read().rvu().bit_is_set() {}
         self.iwdg.rlr().write(|w| w.rl().set(reload));
 
-        // Wait for registers to be updated
-        while self.iwdg.sr().read().bits() != 0 {}
+        while {
+            let sr = self.iwdg.sr().read();
+            sr.pvu().bit_is_set() || sr.rvu().bit_is_set() || sr.wvu().bit_is_set()
+        } {}
 
-        // Refresh counter value
+        // Reloads the downcounter from RLR and re-locks PR/RLR/WINR write access.
         self.feed();
     }
 
-    /// Feeds the watchdog, resetting timer.
-    pub fn feed(&self) {
+    /// Reloads the watchdog downcounter with the configured `RLR` value.
+    pub fn feed(&mut self) {
         self.iwdg.kr().write(|w| w.key().feed());
     }
 }
