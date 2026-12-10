@@ -103,7 +103,6 @@ pub(crate) fn us_to_cycles(us: u32, sysclk: KilohertzU32) -> u32 {
 }
 
 /// Busy-waits for at least `us` microseconds at the given `sysclk` frequency.
-#[allow(dead_code)]
 pub(crate) fn delay_us(us: u32, sysclk: KilohertzU32) {
     let cycles = us_to_cycles(us, sysclk);
     // Guard against `cycles == 0` so `asm::delay` is never called with zero iterations.

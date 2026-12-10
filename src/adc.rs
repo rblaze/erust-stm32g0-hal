@@ -1,60 +1,118 @@
 use crate::gpio::Analog;
-use crate::gpio::gpiob::{PB0, PB1, PB2, PB10};
+use crate::gpio::gpioa::{PA0, PA1, PA2, PA3, PA4, PA5, PA6, PA7};
+use crate::gpio::gpiob::{PB0, PB1, PB2, PB10, PB11, PB12};
+use crate::gpio::gpioc::{PC4, PC5};
 use crate::pac::ADC;
-use crate::pac::adc::chselr1;
 use crate::rcc::{Rcc, ResetEnable};
 
+use fugit::KilohertzU32;
+
+/// Programmable `ADC` sampling duration in `f_ADC` clock cycles.
+pub use crate::pac::adc::smpr::SMP1 as SampleTime;
+
+/// Factory `VREFINT` raw 12-bit calibration value address in engineering bytes
+/// (DS12232 / DS13560 Table 6).
+const VREFINT_CAL_ADDR: usize = 0x1FFF_75AA;
+
+/// Characterization `VDDA` / `VREF+` voltage in millivolts used during factory
+/// `VREFINT` calibration (`3.0 V ± 10 mV`, DS12232 / DS13560 Table 6).
+const VREFINT_CAL_MV: u32 = 3_000;
+
+/// Maximum `ADC` internal voltage regulator startup time in microseconds
+/// (`t_ADCVREG_STUP`, DS12232 Table 56 / DS13560 Table 63).
+const T_ADCVREG_STUP_US: u32 = 20;
+
+/// Maximum `VREFINT` buffer startup time in microseconds
+/// (`t_start_vrefint`, DS12232 Table 24 / DS13560 Table 27).
+const T_START_VREFINT_US: u32 = 12;
+
+/// Extension trait for constraining and initializing the `ADC` peripheral.
 pub trait AdcExt {
+    /// Enables and resets `ADC`, powers up its internal voltage regulator, and configures
+    /// 12-bit single-channel conversions clocked at `PCLK / 2`.
+    ///
+    /// External channels default to [`SampleTime::Cycles39_5`] on `SMP1`, while internal
+    /// `VREFINT` (`Ch13`) is pinned to [`SampleTime::Cycles160_5`] on `SMP2` so `read_vref`
+    /// always satisfies the `4 µs` minimum sampling time up to the `35 MHz` maximum `f_ADC`.
     fn constrain(self, rcc: &mut Rcc) -> Adc;
 }
 
+/// Constrained `ADC` driver.
 #[derive(Debug)]
 pub struct Adc {
     adc: ADC,
+    sysclk: KilohertzU32,
     vref_cache: Option<u16>,
 }
 
 impl AdcExt for ADC {
     fn constrain(self, rcc: &mut Rcc) -> Adc {
+        let sysclk = rcc.sysclk();
         ADC::enable(rcc);
         ADC::reset(rcc);
 
-        // Enable ADC voltage regulator.
+        // RM0444 §15.3.2: enable the internal voltage regulator and wait t_ADCVREG_STUP
+        // before launching calibration or enabling the ADC.
         self.cr().modify(|_, w| w.advregen().enabled());
+        crate::rcc::delay_us(T_ADCVREG_STUP_US, sysclk);
 
-        // RM0444 15.3.3 Calibration can only be initiated when the ADC voltage regulator is
-        // enabled (ADVREGEN = 1 and tADCVREG_SETUP has elapsed) and the ADC is disabled
-        // (when ADEN = 0).
-        // tADCVREG_SETUP = 20us, at 80MHz it's 80*20 = 1600 cycles.
-        // Round up for a safety margin.
-        cortex_m::asm::delay(2000);
+        // Leave CFGR1.CHSELRMOD at its reset value (0 = BitPerInput) so all 19 channels
+        // (Ch0..Ch18) remain addressable via CHSELR0.
+        // Clock the analog block from PCLK/2 to guarantee a 50% duty cycle (RM0444 §15.3.5).
+        self.cfgr2().write(|w| w.ckmode().pclk_div2());
 
-        self.cfgr1().modify(|_, w| w.chselrmod().sequence());
-
-        // Set clock to PCLK/2.
-        // TODO: make this configurable.
-        self.cfgr2().modify(|_, w| w.ckmode().pclk_div2());
+        // Dedicate SMP2 (160.5 cycles >= 4.59 us at <= 35 MHz) to Ch13 (VREFINT) so user
+        // changes to SMP1 for external pins cannot violate t_S_vrefint (>= 4 us).
+        self.smpr()
+            .write(|w| w.smp1().cycles39_5().smp2().cycles160_5().smpsel13().smp2());
 
         Adc {
             adc: self,
+            sysclk,
             vref_cache: None,
         }
     }
 }
 
 impl Adc {
+    /// Sets the sampling duration applied to external `ADC` channels (`SMP1`).
+    ///
+    /// Internal `VREFINT` (`Ch13`) remains bound to `SMP2` (`160.5` cycles) so `read_vref`
+    /// stays within datasheet timing limits regardless of this setting.
+    pub fn set_sample_time(&mut self, sample_time: SampleTime) {
+        self.adc.smpr().modify(|_, w| w.smp1().variant(sample_time));
+    }
+
+    /// Runs hardware offset self-calibration and applies the RM0444 Rev 6 §15.3.3 factor fix.
+    ///
+    /// Also invalidates any cached `VREF+` measurement so subsequent [`Adc::read_voltage`]
+    /// calls re-sample `VREFINT` with the updated calibration factor.
     pub fn calibrate(&mut self) {
         self.adc.isr().write(|w| w.eocal().clear());
         self.adc.cr().modify(|_, w| w.adcal().start_calibration());
-        while self.adc.isr().read().eocal().is_not_complete() {}
+        while self.adc.cr().read().adcal().is_calibrating() {}
         self.adc.isr().write(|w| w.eocal().clear());
 
-        // Doesn't work for some reason. VRef reads ok, but pin returns 0.
-        // Enable auto-on-off mode.
-        // self.adc.cfgr1.modify(|_, w| w.autoff().enabled());
+        // RM0444 Rev 6 §15.3.3 step 4: hardware stores `calfact - 1`; increment and clamp
+        // to 7-bit 0x7F, then write CALFACT while ADEN = 1 and ADSTART = 0 (§15.12.15).
+        let calfact = self
+            .adc
+            .calfact()
+            .read()
+            .calfact()
+            .bits()
+            .saturating_add(1)
+            .min(0x7F);
+        self.power_on();
+        self.adc.calfact().write(|w| w.calfact().set(calfact));
+        self.power_off();
+
+        self.vref_cache = None;
     }
 
     fn power_on(&mut self) {
+        // RM0444 §15.3.4: clear ADRDY by writing 1 before setting ADEN.
+        self.adc.isr().write(|w| w.adrdy().clear());
         self.adc.cr().modify(|_, w| w.aden().enabled());
         while self.adc.isr().read().adrdy().is_not_ready() {}
     }
@@ -64,58 +122,68 @@ impl Adc {
         while self.adc.cr().read().aden().is_enabled() {}
     }
 
+    /// Performs a single blocking 12-bit conversion on `pin` and returns the raw count (`0..=4095`).
     pub fn read<PIN>(&mut self, pin: &mut PIN) -> u16
     where
         PIN: AdcPin,
     {
+        let _ = pin;
         self.power_on();
 
-        self.adc.isr().modify(|_, w| w.ccrdy().clear());
-        // Set pin as the only channel.
+        self.adc.isr().write(|w| w.ccrdy().clear());
         self.adc
-            .chselr1()
-            .write(|w| w.sq1().variant(pin.channel()).sq2().eos());
+            .chselr0()
+            .write(|w| w.chsel(PIN::CHANNEL).selected());
         while self.adc.isr().read().ccrdy().is_not_complete() {}
 
-        // Do conversion.
-        self.adc.isr().modify(|_, w| w.eos().clear());
+        self.adc
+            .isr()
+            .write(|w| w.eoc().clear().eos().clear().ovr().clear());
         self.adc.cr().modify(|_, w| w.adstart().start_conversion());
-        // Wait for conversion to complete.
         while self.adc.isr().read().eos().is_not_complete() {}
 
+        // Read DR before powering down; reading DR also clears EOC in hardware.
+        let sample = self.adc.dr().read().data().bits();
+        self.adc.isr().write(|w| w.eos().clear());
         self.power_off();
-        self.adc.dr().read().data().bits()
+        sample
     }
 
+    /// Measures `pin` and converts the reading to millivolts using the cached `VREF+` value.
+    ///
+    /// Samples and caches `VREFINT` on the first call (or after [`Adc::calibrate`]). Call
+    /// [`Adc::read_vref`] directly to refresh the cached supply reference when `VDDA` changes.
     pub fn read_voltage<PIN>(&mut self, pin: &mut PIN) -> u16
     where
         PIN: AdcPin,
     {
-        let vref: u32 = self.read_vref_cached().into();
-        let raw: u32 = self.read(pin).into();
-
-        let adc_mv = (vref * raw) >> 12;
-        adc_mv as u16
+        let vref = self.read_vref_cached();
+        let raw = self.read(pin);
+        raw_to_millivolts(raw, vref)
     }
 
+    /// Measures the internal voltage reference (`VREFINT`) to compute `VREF+` / `VDDA` in millivolts.
+    ///
+    /// Updates the internal `VREF+` cache on success. Returns `0` without updating the cache if
+    /// the raw `VREFINT` conversion unexpectedly yields `0`.
     pub fn read_vref(&mut self) -> u16 {
         self.adc.ccr().modify(|_, w| w.vrefen().enabled());
-        let val: u32 = self.read(&mut VRef).into();
+        crate::rcc::delay_us(T_START_VREFINT_US, self.sysclk);
+        let val = self.read(&mut VRef);
+        // Disable VREFINT before returning so Stop modes do not draw buffer quiescent current.
         self.adc.ccr().modify(|_, w| w.vrefen().disabled());
 
         #[allow(unsafe_code)]
-        let vref_cal: u32 = unsafe {
-            // DS12766 3.13.2
-            core::ptr::read_volatile(0x1FFF_75AA as *const u16) as u32
-        };
+        let vref_cal = unsafe { core::ptr::read_volatile(VREFINT_CAL_ADDR as *const u16) };
 
-        // RM0454 14.9 Calculating the actual VDDA voltage using the internal reference voltage
-        // V_DDA = 3 V x VREFINT_CAL / VREFINT_DATA
-        let vref = (vref_cal * 3_000_u32 / val) as u16;
+        let Some(vref) = calculate_vref_mv(vref_cal, val) else {
+            return 0;
+        };
         self.vref_cache = Some(vref);
         vref
     }
 
+    /// Returns the cached `VREF+` voltage in millivolts, sampling [`Adc::read_vref`] if uncached.
     pub fn read_vref_cached(&mut self) -> u16 {
         if let Some(vref) = self.vref_cache {
             return vref;
@@ -125,32 +193,89 @@ impl Adc {
     }
 }
 
+/// Computes `VREF+` in millivolts from factory `VREFINT_CAL` and measured `VREFINT_DATA`
+/// (RM0444 §15.9). Returns `None` when `vref_data == 0`, and saturates at `u16::MAX`.
+#[must_use]
+fn calculate_vref_mv(vref_cal: u16, vref_data: u16) -> Option<u16> {
+    if vref_data == 0 {
+        return None;
+    }
+    let mv = (u32::from(vref_cal) * VREFINT_CAL_MV) / u32::from(vref_data);
+    Some(u16::try_from(mv).unwrap_or(u16::MAX))
+}
+
+/// Converts a 12-bit right-aligned `ADC` sample to millivolts relative to `vref_mv`.
+#[must_use]
+fn raw_to_millivolts(raw: u16, vref_mv: u16) -> u16 {
+    let mv = (u32::from(vref_mv) * u32::from(raw)) >> 12;
+    u16::try_from(mv).unwrap_or(u16::MAX)
+}
+
+/// Internal `VREFINT` bandgap voltage reference channel (`ADC` channel 13).
 #[derive(Debug)]
 pub struct VRef;
 
-pub trait AdcPin {
-    fn channel(&self) -> chselr1::SQ1;
+mod sealed {
+    pub trait AdcChannel {
+        const CHANNEL: u8;
+    }
 }
 
+/// Marker trait for analog inputs connected to an `ADC` channel (`Ch0..Ch18`).
+pub trait AdcPin: sealed::AdcChannel {}
+
 macro_rules! adc_pin {
-    ($name:ident, $channel:ident) => {
-        impl AdcPin for $name<Analog> {
-            fn channel(&self) -> chselr1::SQ1 {
-                chselr1::SQ1::$channel
-            }
+    ($name:ident, $channel:literal) => {
+        impl sealed::AdcChannel for $name<Analog> {
+            const CHANNEL: u8 = $channel;
         }
+
+        impl AdcPin for $name<Analog> {}
     };
 }
 
-adc_pin!(PB0, Ch8);
-adc_pin!(PB1, Ch9);
-adc_pin!(PB2, Ch10);
-adc_pin!(PB10, Ch11);
-// adc_pin!(PB11, Ch15);
-// adc_pin!(PB12, Ch16);
+// DS12232 Table 12 (STM32G071) & DS13560 Table 12 (STM32G0B1): 16 external analog inputs.
+adc_pin!(PA0, 0);
+adc_pin!(PA1, 1);
+adc_pin!(PA2, 2);
+adc_pin!(PA3, 3);
+adc_pin!(PA4, 4);
+adc_pin!(PA5, 5);
+adc_pin!(PA6, 6);
+adc_pin!(PA7, 7);
+adc_pin!(PB0, 8);
+adc_pin!(PB1, 9);
+adc_pin!(PB2, 10);
+adc_pin!(PB10, 11);
+adc_pin!(PB11, 15);
+adc_pin!(PB12, 16);
+adc_pin!(PC4, 17);
+adc_pin!(PC5, 18);
 
-impl AdcPin for VRef {
-    fn channel(&self) -> chselr1::SQ1 {
-        chselr1::SQ1::Ch13
+impl sealed::AdcChannel for VRef {
+    const CHANNEL: u8 = 13;
+}
+
+impl AdcPin for VRef {}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_calculate_vref_mv() {
+        assert_eq!(calculate_vref_mv(1650, 0), None);
+        assert_eq!(calculate_vref_mv(1650, 1650), Some(3_000));
+        assert_eq!(calculate_vref_mv(1650, 1500), Some(3_300));
+        // Abnormally small denominator saturates instead of wrapping u16.
+        assert_eq!(calculate_vref_mv(1650, 1), Some(u16::MAX));
+    }
+
+    #[test]
+    fn test_raw_to_millivolts() {
+        assert_eq!(raw_to_millivolts(0, 3_300), 0);
+        assert_eq!(raw_to_millivolts(2048, 3_300), 1_650);
+        assert_eq!(raw_to_millivolts(4095, 3_300), 3_299);
+        assert_eq!(raw_to_millivolts(4095, u16::MAX), 65_519);
     }
 }
