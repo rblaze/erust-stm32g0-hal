@@ -64,7 +64,7 @@ impl Bus<crate::pac::USB> {
                     .set_bit()
                     .suspm()
                     .set_bit()
-                    .resetm()
+                    .rst_dconm()
                     .set_bit()
             });
         });
@@ -80,7 +80,7 @@ impl Bus<crate::pac::USB> {
                     .clear_bit()
                     .suspm()
                     .clear_bit()
-                    .resetm()
+                    .rst_dconm()
                     .clear_bit()
             });
         });
