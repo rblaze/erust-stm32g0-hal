@@ -1,10 +1,10 @@
-#![allow(unsafe_code, unused)]
+use paste::paste;
 
 use crate::gpio::SignalEdge;
 use crate::pac::EXTI;
 
-/// EXTI trigger event
-#[derive(Debug, Eq, PartialEq, PartialOrd, Clone, Copy)]
+/// `EXTI` configurable and direct wakeup event lines (RM0444 Table 65).
+#[derive(Debug, Eq, PartialEq, PartialOrd, Ord, Clone, Copy, Hash)]
 pub enum Event {
     Gpio0 = 0,
     Gpio1 = 1,
@@ -51,89 +51,163 @@ pub enum Event {
     Usb = 36,
 }
 
-/// Extension trait for EXTI
+/// Extension trait for managing `EXTI` interrupt masks and edge pending flags.
 pub trait ExtiExt {
-    /// Interrupt enable
-    fn listen(&self, ev: Event);
-    /// Interrupt disable
-    fn unlisten(&self, ev: Event);
-    /// Indicate if the interrupt is currently pending
+    /// Unmasks CPU interrupt generation for `ev` in `EXTI_IMR1` / `EXTI_IMR2`.
+    fn listen(&mut self, ev: Event);
+
+    /// Masks CPU interrupt generation for `ev` and clears any latched `EXTI` pending flags.
+    fn unlisten(&mut self, ev: Event);
+
+    /// Reports whether `ev` has a latched edge pending flag matching `edge`.
+    ///
+    /// Direct peripheral wakeup lines have no pending flag in `EXTI` (RM0444 §13.4) and
+    /// always return `false`; check the originating peripheral's status register instead.
+    #[must_use]
     fn is_pending(&self, ev: Event, edge: SignalEdge) -> bool;
-    /// Clear interrupt pending flag
-    fn unpend(&self, ev: Event);
+
+    /// Clears both rising and falling `EXTI` pending flags for configurable lines.
+    ///
+    /// No-ops for direct peripheral wakeup lines, whose pending flags reside in the
+    /// originating peripheral rather than `EXTI` (RM0444 §13.4).
+    fn unpend(&mut self, ev: Event);
 }
 
-impl ExtiExt for EXTI {
-    fn listen(&self, ev: Event) {
-        let line = ev as u8;
-
-        unsafe {
-            match line {
-                0..=31 => self.imr1().modify(|r, w| w.bits(r.bits() | (1 << line))),
-                32..=36 => self
-                    .imr2()
-                    .modify(|r, w| w.bits(r.bits() | (1 << (line - 32)))),
-                _ => unreachable!(),
-            };
-        }
-    }
-
-    fn unlisten(&self, ev: Event) {
-        self.unpend(ev);
-
-        let line = ev as u8;
-        unsafe {
-            match line {
-                0..=31 => self.imr1().modify(|r, w| w.bits(r.bits() & !(1 << line))),
-                32..=36 => self
-                    .imr2()
-                    .modify(|r, w| w.bits(r.bits() & !(1 << (line - 32)))),
-                _ => unreachable!(),
-            };
-        }
-    }
-
-    fn is_pending(&self, ev: Event, edge: SignalEdge) -> bool {
-        let line = ev as u8;
-
-        match line {
-            0..=31 => match edge {
-                SignalEdge::Rising => self.rpr1().read().bits() & (1 << line) != 0,
-                SignalEdge::Falling => self.fpr1().read().bits() & (1 << line) != 0,
-                SignalEdge::Both => {
-                    self.rpr1().read().bits() & (1 << line) != 0
-                        || self.fpr1().read().bits() & (1 << line) != 0
+macro_rules! impl_exti {
+    (
+        configurable: [
+            $( $(#[$c_meta:meta])* $c_variant:ident => ($imr:ident, $rpr:ident, $fpr:ident, $n:literal) ),+ $(,)?
+        ],
+        direct: [
+            $( $(#[$d_meta:meta])* $d_variant:ident => ($d_imr:ident, $d_n:literal) ),+ $(,)?
+        ] $(,)?
+    ) => {
+        paste! {
+            impl ExtiExt for EXTI {
+                fn listen(&mut self, ev: Event) {
+                    match ev {
+                        $(
+                            $(#[$c_meta])*
+                            Event::$c_variant => {
+                                self.$imr().modify(|_, w| w.[<im $n>]().unmasked());
+                            }
+                        )+
+                        $(
+                            $(#[$d_meta])*
+                            Event::$d_variant => {
+                                self.$d_imr().modify(|_, w| w.[<im $d_n>]().unmasked());
+                            }
+                        )+
+                    }
                 }
-            },
-            #[cfg(feature = "stm32g0b1")]
-            32..=36 => match edge {
-                SignalEdge::Rising => self.rpr2().read().bits() & (1 << (line - 32)) != 0,
-                SignalEdge::Falling => self.fpr2().read().bits() & (1 << (line - 32)) != 0,
-                SignalEdge::Both => {
-                    self.rpr2().read().bits() & (1 << (line - 32)) != 0
-                        || self.fpr2().read().bits() & (1 << (line - 32)) != 0
-                }
-            },
-            _ => false,
-        }
-    }
 
-    fn unpend(&self, ev: Event) {
-        let line = ev as u8;
+                fn unlisten(&mut self, ev: Event) {
+                    // Mask before unpending so an edge arriving during teardown cannot relatch.
+                    match ev {
+                        $(
+                            $(#[$c_meta])*
+                            Event::$c_variant => {
+                                self.$imr().modify(|_, w| w.[<im $n>]().masked());
+                            }
+                        )+
+                        $(
+                            $(#[$d_meta])*
+                            Event::$d_variant => {
+                                self.$d_imr().modify(|_, w| w.[<im $d_n>]().masked());
+                            }
+                        )+
+                    }
+                    self.unpend(ev);
+                }
 
-        unsafe {
-            match line {
-                0..=18 | 20 => {
-                    self.rpr1().modify(|_, w| w.bits(1 << line));
-                    self.fpr1().modify(|_, w| w.bits(1 << line));
+                fn is_pending(&self, ev: Event, edge: SignalEdge) -> bool {
+                    match ev {
+                        $(
+                            $(#[$c_meta])*
+                            Event::$c_variant => match edge {
+                                SignalEdge::Rising => self.$rpr().read().[<rpif $n>]().is_pending(),
+                                SignalEdge::Falling => self.$fpr().read().[<fpif $n>]().is_pending(),
+                                SignalEdge::Both => {
+                                    self.$rpr().read().[<rpif $n>]().is_pending()
+                                        || self.$fpr().read().[<fpif $n>]().is_pending()
+                                }
+                            },
+                        )+
+                        // Direct lines bypass the EXTI edge detector and have no bits in RPRx/FPRx
+                        // (RM0444 §13.3–13.4); the originating peripheral latches pending status.
+                        $(
+                            $(#[$d_meta])*
+                            Event::$d_variant => false,
+                        )+
+                    }
                 }
-                #[cfg(feature = "stm32g0b1")]
-                34 => {
-                    self.rpr2().modify(|_, w| w.bits(1 << (line - 32)));
-                    self.fpr2().modify(|_, w| w.bits(1 << (line - 32)));
+
+                fn unpend(&mut self, ev: Event) {
+                    match ev {
+                        $(
+                            $(#[$c_meta])*
+                            Event::$c_variant => {
+                                self.$rpr().write(|w| w.[<rpif $n>]().clear());
+                                self.$fpr().write(|w| w.[<fpif $n>]().clear());
+                            }
+                        )+
+                        $(
+                            $(#[$d_meta])*
+                            Event::$d_variant => {}
+                        )+
+                    }
                 }
-                _ => unreachable!(),
             }
         }
-    }
+    };
 }
+
+impl_exti!(
+    configurable: [
+        Gpio0 => (imr1, rpr1, fpr1, 0),
+        Gpio1 => (imr1, rpr1, fpr1, 1),
+        Gpio2 => (imr1, rpr1, fpr1, 2),
+        Gpio3 => (imr1, rpr1, fpr1, 3),
+        Gpio4 => (imr1, rpr1, fpr1, 4),
+        Gpio5 => (imr1, rpr1, fpr1, 5),
+        Gpio6 => (imr1, rpr1, fpr1, 6),
+        Gpio7 => (imr1, rpr1, fpr1, 7),
+        Gpio8 => (imr1, rpr1, fpr1, 8),
+        Gpio9 => (imr1, rpr1, fpr1, 9),
+        Gpio10 => (imr1, rpr1, fpr1, 10),
+        Gpio11 => (imr1, rpr1, fpr1, 11),
+        Gpio12 => (imr1, rpr1, fpr1, 12),
+        Gpio13 => (imr1, rpr1, fpr1, 13),
+        Gpio14 => (imr1, rpr1, fpr1, 14),
+        Gpio15 => (imr1, rpr1, fpr1, 15),
+        Pvd => (imr1, rpr1, fpr1, 16),
+        Comp1 => (imr1, rpr1, fpr1, 17),
+        Comp2 => (imr1, rpr1, fpr1, 18),
+        #[cfg(feature = "stm32g0b1")]
+        Comp3 => (imr1, rpr1, fpr1, 20),
+        #[cfg(feature = "stm32g0b1")]
+        Vddio2 => (imr2, rpr2, fpr2, 34),
+    ],
+    direct: [
+        Rtc => (imr1, 19),
+        Tamp => (imr1, 21),
+        #[cfg(feature = "stm32g0b1")]
+        I2c2 => (imr1, 22),
+        I2c1 => (imr1, 23),
+        #[cfg(feature = "stm32g0b1")]
+        Usart3 => (imr1, 24),
+        Usart1 => (imr1, 25),
+        Usart2 => (imr1, 26),
+        Cec => (imr1, 27),
+        LpUart1 => (imr1, 28),
+        LpTim1 => (imr1, 29),
+        LpTim2 => (imr1, 30),
+        LseCss => (imr1, 31),
+        Ucpd1 => (imr2, 32),
+        Ucpd2 => (imr2, 33),
+        #[cfg(feature = "stm32g0b1")]
+        LpUart2 => (imr2, 35),
+        #[cfg(feature = "stm32g0b1")]
+        Usb => (imr2, 36),
+    ],
+);

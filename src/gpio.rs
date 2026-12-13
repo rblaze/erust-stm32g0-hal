@@ -1,73 +1,78 @@
-#![allow(unused)]
 use core::marker::PhantomData;
 
+pub use embedded_hal::digital::PinState;
 use paste::paste;
 
-use crate::pac::{EXTI, GPIOA, GPIOB, GPIOC, GPIOD};
+use crate::pac::gpioa::afrl::ALTERNATE_FUNCTION;
+use crate::pac::{EXTI, GPIOA, GPIOB, GPIOC, GPIOD, GPIOF};
 use crate::rcc::{Rcc, ResetEnable};
 
 #[cfg(feature = "stm32g0b1")]
 use crate::pac::GPIOE;
 
-/// Extension trait to split a GPIO peripheral in independent pins and registers
+/// Extension trait that splits a `GPIO` port into independent pin handles.
 pub trait GpioExt {
-    /// The parts to split the GPIO into
+    /// Collection of pin handles belonging to the port.
     type Parts;
 
-    /// Splits the GPIO block into independent pins and registers
+    /// Enables and resets the `GPIO` port clock, returning ownership of its pins in their
+    /// hardware reset modes.
     fn split(self, rcc: &mut Rcc) -> Self::Parts;
 }
 
-/// Trigger edge
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+/// External interrupt edge sensitivity.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum SignalEdge {
     Rising,
     Falling,
     Both,
 }
 
-/// Input mode
+/// Type tag for digital input mode, parameterized by pull-resistor tag `MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Input<MODE> {
     _mode: PhantomData<MODE>,
 }
 
-/// Floating input
+/// Type tag for floating input (no internal pull resistor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Floating;
 
-/// Pulled down input
+/// Type tag for internal pull-down resistor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullDown;
 
-/// Pulled up input
+/// Type tag for internal pull-up resistor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullUp;
 
-/// Output mode
+/// Type tag for digital output mode, parameterized by driver tag `MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Output<MODE> {
     _mode: PhantomData<MODE>,
 }
 
-/// Open drain input or output
+/// Type tag for open-drain output driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenDrain;
 
-/// Push pull output
+/// Type tag for push-pull output driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushPull;
 
-/// Analog mode
+/// Type tag for high-impedance analog mode (hardware reset default for non-SWD pins).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Analog;
 
-/// Alternate function mode
+/// Type tag for alternate-function mode on multiplexer slot `N` with driver tag `OTYPE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Alternate<const N: u8>;
+pub struct Alternate<const N: u8, OTYPE = PushPull> {
+    _mode: PhantomData<OTYPE>,
+}
 
-/// Alternate function numbers
+/// Crate-internal alternate function selector for peripheral drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(dead_code)]
 pub(crate) enum AltFunction {
     AF0 = 0,
     AF1 = 1,
@@ -77,237 +82,372 @@ pub(crate) enum AltFunction {
     AF5 = 5,
     AF6 = 6,
     AF7 = 7,
+    #[cfg(feature = "stm32g0b1")]
     AF8 = 8,
+    #[cfg(feature = "stm32g0b1")]
     AF9 = 9,
+    #[cfg(feature = "stm32g0b1")]
     AF10 = 10,
 }
 
+impl From<AltFunction> for ALTERNATE_FUNCTION {
+    fn from(af: AltFunction) -> Self {
+        match af {
+            AltFunction::AF0 => Self::Af0,
+            AltFunction::AF1 => Self::Af1,
+            AltFunction::AF2 => Self::Af2,
+            AltFunction::AF3 => Self::Af3,
+            AltFunction::AF4 => Self::Af4,
+            AltFunction::AF5 => Self::Af5,
+            AltFunction::AF6 => Self::Af6,
+            AltFunction::AF7 => Self::Af7,
+            #[cfg(feature = "stm32g0b1")]
+            AltFunction::AF8 => Self::Af8,
+            #[cfg(feature = "stm32g0b1")]
+            AltFunction::AF9 => Self::Af9,
+            #[cfg(feature = "stm32g0b1")]
+            AltFunction::AF10 => Self::Af10,
+        }
+    }
+}
+
 mod marker {
-    use super::Alternate;
+    use super::{ALTERNATE_FUNCTION, Alternate};
 
-    // Marker trait for allowed alternate function values
-    pub trait AF {}
+    /// Seal mapping valid alternate-function numbers to PAC `ALTERNATE_FUNCTION` variants.
+    pub trait AF {
+        const VARIANT: ALTERNATE_FUNCTION;
+    }
 
-    impl AF for Alternate<0> {}
-    impl AF for Alternate<1> {}
-    impl AF for Alternate<2> {}
-    impl AF for Alternate<3> {}
-    impl AF for Alternate<4> {}
-    impl AF for Alternate<5> {}
-    impl AF for Alternate<6> {}
-    impl AF for Alternate<7> {}
-    impl AF for Alternate<8> {}
-    impl AF for Alternate<9> {}
-    impl AF for Alternate<10> {}
+    macro_rules! impl_af {
+        ($($n:literal => $variant:ident),+ $(,)?) => {
+            $(
+                impl<OTYPE> AF for Alternate<$n, OTYPE> {
+                    const VARIANT: ALTERNATE_FUNCTION = ALTERNATE_FUNCTION::$variant;
+                }
+            )+
+        };
+    }
 
-    // Marker trait for modes able to generate interrupts
+    impl_af!(
+        0 => Af0,
+        1 => Af1,
+        2 => Af2,
+        3 => Af3,
+        4 => Af4,
+        5 => Af5,
+        6 => Af6,
+        7 => Af7,
+    );
+
+    // DS13560 Tables 14 & 16: STM32G0B1 wires AF8..AF10 on GPIOA and GPIOB.
+    #[cfg(feature = "stm32g0b1")]
+    impl_af!(
+        8 => Af8,
+        9 => Af9,
+        10 => Af10,
+    );
+
+    /// Marker trait for digital pin modes that keep the input Schmitt trigger active for `EXTI`.
     pub trait Interruptable {}
 
     impl<MODE> Interruptable for super::Input<MODE> {}
     impl<MODE> Interruptable for super::Output<MODE> {}
 }
 
-macro_rules! gpio_common {
-    ($GPIO:ident, $port:ident, [$($PXi:ident: (
-        $i:literal, $default_mode:ty, $afreg:ident),)+]) => {
-    use paste::paste;
-    paste! {
-        use super::{GpioExt, ResetEnable, Rcc, EXTI, $GPIO};
-        use super::{Output, PushPull, OpenDrain};
-        use super::{Input, Floating, PullUp, PullDown};
-        use super::{Analog, Alternate, AltFunction};
-        use super::SignalEdge;
-        use super::marker::{AF, Interruptable};
-
-        use core::marker::PhantomData;
-
-        impl GpioExt for $GPIO {
-            type Parts = Parts;
-
-            fn split(self, rcc: &mut Rcc) -> Self::Parts {
-                $GPIO::enable(rcc);
-                $GPIO::reset(rcc);
-
-                Self::Parts{
-                    $(
-                        [<$PXi:lower>]: $PXi { _mode: PhantomData },
-                    )+
-                }
-            }
-        }
-
-        #[derive(Debug)]
-        pub struct Parts {
-            $(
-                pub [<$PXi:lower>]: $PXi<$default_mode>,
-            )+
-        }
-
-        $(
-            #[derive(Debug)]
-            pub struct $PXi<MODE> {
-                _mode: PhantomData<MODE>,
-            }
-
-            #[allow(unsafe_code)]
-            impl<MODE> $PXi<MODE> {
-                pub fn into_push_pull_output(self) -> $PXi<Output<PushPull>> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.pupdr().modify(|_, w| w.[<pupdr $i>]().floating());
-                    rb.otyper().modify(|_, w| w.[<ot $i>]().push_pull());
-                    rb.moder().modify(|_, w| w.[<moder $i>]().output());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub fn into_open_drain_output(self) -> $PXi<Output<OpenDrain>> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.pupdr().modify(|_, w| w.[<pupdr $i>]().floating());
-                    rb.otyper().modify(|_, w| w.[<ot $i>]().open_drain());
-                    rb.moder().modify(|_, w| w.[<moder $i>]().output());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub fn into_floating_input(self) -> $PXi<Input<Floating>> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.pupdr().modify(|_, w| w.[<pupdr $i>]().floating());
-                    rb.moder().modify(|_, w| w.[<moder $i>]().input());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub fn into_pulldown_input(self) -> $PXi<Input<PullDown>> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.pupdr().modify(|_, w| w.[<pupdr $i>]().pull_down());
-                    rb.moder().modify(|_, w| w.[<moder $i>]().input());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub fn into_pullup_input(self) -> $PXi<Input<PullUp>> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.pupdr().modify(|_, w| w.[<pupdr $i>]().pull_up());
-                    rb.moder().modify(|_, w| w.[<moder $i>]().input());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub fn into_analog(self) -> $PXi<Analog> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.pupdr().modify(|_, w| w.[<pupdr $i>]().floating());
-                    rb.moder().modify(|_, w| w.[<moder $i>]().analog());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub fn into_alternate_function<const N: u8>(self) -> $PXi<Alternate<N>>
-                where Alternate<N> : AF {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.$afreg().modify(|_, w| unsafe { w.[<afrel $i>]().bits(N) });
-                    rb.moder().modify(|_, w| w.[<moder $i>]().alternate());
-                    $PXi { _mode: PhantomData }
-                }
-
-                pub(crate) fn set_alternate_function_mode(&self, mode: AltFunction) {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.$afreg().modify(|_, w| unsafe { w.[<afrel $i>]().bits(mode as u8) });
-                    rb.moder().modify(|_, w| w.[<moder $i>]().alternate());
-                }
-            }
-
-            impl<MODE> embedded_hal::digital::ErrorType for $PXi<MODE> {
-                type Error = core::convert::Infallible;
-            }
-
-            impl<MODE> embedded_hal::digital::InputPin for $PXi<Input<MODE>> {
-                #[allow(unsafe_code)]
-                fn is_high(&mut self) -> Result<bool, Self::Error> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    Ok(rb.idr().read().[<idr $i>]().is_high())
-                }
-
-                fn is_low(&mut self) -> Result<bool, Self::Error> {
-                    self.is_high().map(|v| !v)
-                }
-            }
-
-            #[allow(unsafe_code)]
-            impl<MODE> embedded_hal::digital::OutputPin for $PXi<Output<MODE>> {
-                fn set_high(&mut self) -> Result<(), Self::Error> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.bsrr().write(|w| w.[<bs $i>]().set_());
-                    Ok(())
-                }
-
-                fn set_low(&mut self) -> Result<(), Self::Error> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    rb.bsrr().write(|w| w.[<br $i>]().reset());
-                    Ok(())
-                }
-            }
-
-            impl<MODE> embedded_hal::digital::StatefulOutputPin for $PXi<Output<MODE>> {
-                #[allow(unsafe_code)]
-                fn is_set_high(&mut self) -> Result<bool, Self::Error> {
-                    let rb = unsafe { &(*$GPIO::ptr()) };
-                    Ok(rb.odr().read().[<odr $i>]().is_high())
-                }
-
-                fn is_set_low(&mut self) -> Result<bool, Self::Error> {
-                    self.is_set_high().map(|v| !v)
-                }
-            }
-        )+
-    }
-    };
-}
-
 macro_rules! gpio {
-    ($GPIO:ident, $port:ident, [$($PXi:ident: (
-            $i:literal, $default_mode:ty, $afreg:ident),)+]) => {
-    paste! {
-        pub mod [<$GPIO:lower>] {
-            gpio_common!($GPIO, $port, [$($PXi: ($i, $default_mode, $afreg),)+]);
-        }
-    }
-    };
     ($GPIO:ident, $port:ident, [$($PXi:ident: (
         $i:literal, $default_mode:ty, $afreg:ident,
         $muxreg:ident, $muxbits:ident),)+]) => {
     paste! {
         pub mod [<$GPIO:lower>] {
-            gpio_common!($GPIO, $port, [$($PXi: ($i, $default_mode, $afreg),)+]);
+            use core::marker::PhantomData;
+
+            use super::{
+                AltFunction, Alternate, Analog, EXTI, Floating, GpioExt, Input, OpenDrain, Output,
+                PinState, PullDown, PullUp, PushPull, Rcc, ResetEnable, SignalEdge, $GPIO,
+            };
+            use super::marker::{AF, Interruptable};
+
+            impl GpioExt for $GPIO {
+                type Parts = Parts;
+
+                fn split(self, rcc: &mut Rcc) -> Self::Parts {
+                    $GPIO::enable(rcc);
+                    $GPIO::reset(rcc);
+
+                    Self::Parts {
+                        $(
+                            [<$PXi:lower>]: $PXi { _mode: PhantomData },
+                        )+
+                    }
+                }
+            }
+
+            #[derive(Debug)]
+            pub struct Parts {
+                $(
+                    pub [<$PXi:lower>]: $PXi<$default_mode>,
+                )+
+            }
+
             $(
-                impl<MODE> $PXi<MODE> where MODE: Interruptable {
+                #[derive(Debug)]
+                pub struct $PXi<MODE> {
+                    _mode: PhantomData<MODE>,
+                }
+
+                #[allow(unsafe_code)]
+                impl<MODE> $PXi<MODE> {
+                    #[inline(always)]
+                    fn write_output_state(initial_state: PinState) {
+                        let rb = unsafe { &(*$GPIO::ptr()) };
+                        match initial_state {
+                            PinState::High => rb.bsrr().write(|w| w.[<bs $i>]().set_()),
+                            PinState::Low => rb.bsrr().write(|w| w.[<br $i>]().reset()),
+                        };
+                    }
+
+                    /// Configures the pin as a push-pull output initially driven low.
+                    ///
+                    /// Use [`Self::into_push_pull_output_in_state`] when driving active-low signals
+                    /// to avoid a low pulse during mode transition.
+                    pub fn into_push_pull_output(self) -> $PXi<Output<PushPull>> {
+                        self.into_push_pull_output_in_state(PinState::Low)
+                    }
+
+                    /// Configures the pin as a push-pull output preloaded to `initial_state`
+                    /// before enabling the output driver.
+                    pub fn into_push_pull_output_in_state(
+                        self,
+                        initial_state: PinState,
+                    ) -> $PXi<Output<PushPull>> {
+                        // Write BSRR before MODER so ODR holds `initial_state` the instant the driver enables.
+                        Self::write_output_state(initial_state);
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                            rb.otyper().modify(|_, w| w.[<ot $i>]().push_pull());
+                            rb.moder().modify(|_, w| w.[<mode $i>]().output());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin as an open-drain output initially pulling low.
+                    ///
+                    /// Use [`Self::into_open_drain_output_in_state`] with [`PinState::High`] to
+                    /// enter open-drain mode in the released (high-Z) state without glitching the bus.
+                    pub fn into_open_drain_output(self) -> $PXi<Output<OpenDrain>> {
+                        self.into_open_drain_output_in_state(PinState::Low)
+                    }
+
+                    /// Configures the pin as an open-drain output preloaded to `initial_state`
+                    /// before enabling the output driver.
+                    pub fn into_open_drain_output_in_state(
+                        self,
+                        initial_state: PinState,
+                    ) -> $PXi<Output<OpenDrain>> {
+                        Self::write_output_state(initial_state);
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                            rb.otyper().modify(|_, w| w.[<ot $i>]().open_drain());
+                            rb.moder().modify(|_, w| w.[<mode $i>]().output());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin as a floating digital input.
+                    pub fn into_floating_input(self) -> $PXi<Input<Floating>> {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.moder().modify(|_, w| w.[<mode $i>]().input());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin as a digital input with its internal pull-down enabled.
+                    pub fn into_pulldown_input(self) -> $PXi<Input<PullDown>> {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.moder().modify(|_, w| w.[<mode $i>]().input());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().pull_down());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin as a digital input with its internal pull-up enabled.
+                    pub fn into_pullup_input(self) -> $PXi<Input<PullUp>> {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.moder().modify(|_, w| w.[<mode $i>]().input());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().pull_up());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin for high-impedance analog operation with pull resistors disabled.
+                    pub fn into_analog(self) -> $PXi<Analog> {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.moder().modify(|_, w| w.[<mode $i>]().analog());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin for push-pull alternate function `N` with pull resistors disabled.
+                    pub fn into_alternate<const N: u8>(self) -> $PXi<Alternate<N, PushPull>>
+                    where
+                        Alternate<N, PushPull>: AF,
+                    {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            // RM0444 §7.3.2: select AF mux, output type, and pull resistors before MODER.
+                            rb.$afreg().modify(|_, w| {
+                                w.[<afsel $i>]()
+                                    .variant(Alternate::<N, PushPull>::VARIANT)
+                            });
+                            rb.otyper().modify(|_, w| w.[<ot $i>]().push_pull());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                            rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    /// Configures the pin for open-drain alternate function `N` with pull resistors disabled.
+                    pub fn into_alternate_open_drain<const N: u8>(
+                        self,
+                    ) -> $PXi<Alternate<N, OpenDrain>>
+                    where
+                        Alternate<N, OpenDrain>: AF,
+                    {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.$afreg().modify(|_, w| {
+                                w.[<afsel $i>]()
+                                    .variant(Alternate::<N, OpenDrain>::VARIANT)
+                            });
+                            rb.otyper().modify(|_, w| w.[<ot $i>]().open_drain());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                            rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
+                        });
+                        $PXi { _mode: PhantomData }
+                    }
+
+                    #[allow(dead_code)]
+                    pub(crate) fn set_alternate_function_mode(&self, mode: AltFunction) {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.$afreg()
+                                .modify(|_, w| w.[<afsel $i>]().variant(mode.into()));
+                            rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
+                        });
+                    }
+
+                    /// Configures push-pull floating alternate-function mode without passing through GPIO output.
+                    #[allow(dead_code)]
+                    pub(crate) fn setup_push_pull_af(&mut self, af: AltFunction) {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.$afreg()
+                                .modify(|_, w| w.[<afsel $i>]().variant(af.into()));
+                            rb.otyper().modify(|_, w| w.[<ot $i>]().push_pull());
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                            rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
+                        });
+                    }
+
+                    /// Configures open-drain alternate-function mode (with optional internal pull-up)
+                    /// without driving the pad low through GPIO output mode.
+                    #[allow(dead_code)]
+                    pub(crate) fn setup_open_drain_af(&mut self, af: AltFunction, pull_up: bool) {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.$afreg()
+                                .modify(|_, w| w.[<afsel $i>]().variant(af.into()));
+                            rb.otyper().modify(|_, w| w.[<ot $i>]().open_drain());
+                            rb.pupdr().modify(|_, w| {
+                                if pull_up {
+                                    w.[<pupd $i>]().pull_up()
+                                } else {
+                                    w.[<pupd $i>]().floating()
+                                }
+                            });
+                            rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
+                        });
+                    }
+                }
+
+                impl<MODE> $PXi<MODE>
+                where
+                    MODE: Interruptable,
+                {
+                    /// Routes this pin's port to `EXTI` line `$i` in `EXTI_EXTICRx`.
                     pub fn make_interrupt_source(&mut self, exti: &mut EXTI) {
                         exti.$muxreg().modify(|_, w| w.$muxbits().$port());
                     }
 
-                    #[cfg(feature = "stm32g071")]
+                    /// Sets the active `EXTI` trigger edge(s) for line `$i`, clearing unselected edges.
                     pub fn trigger_on_edge(&mut self, edge: SignalEdge, exti: &mut EXTI) {
                         match edge {
                             SignalEdge::Rising => {
-                                exti.rtsr1().modify(|_, w| w.[<tr $i>]().enabled());
-                            },
+                                exti.rtsr1().modify(|_, w| w.[<rt $i>]().enabled());
+                                exti.ftsr1().modify(|_, w| w.[<ft $i>]().disabled());
+                            }
                             SignalEdge::Falling => {
-                                exti.ftsr1().modify(|_, w| w.[<tr $i>]().enabled());
-                            },
+                                exti.ftsr1().modify(|_, w| w.[<ft $i>]().enabled());
+                                exti.rtsr1().modify(|_, w| w.[<rt $i>]().disabled());
+                            }
                             SignalEdge::Both => {
-                                exti.rtsr1().modify(|_, w| w.[<tr $i>]().enabled());
-                                exti.ftsr1().modify(|_, w| w.[<tr $i>]().enabled());
+                                exti.rtsr1().modify(|_, w| w.[<rt $i>]().enabled());
+                                exti.ftsr1().modify(|_, w| w.[<ft $i>]().enabled());
                             }
                         }
                     }
+                }
 
-                    #[cfg(feature = "stm32g0b1")]
-                    pub fn trigger_on_edge(&mut self, edge: SignalEdge, exti: &mut EXTI) {
-                        match edge {
-                            SignalEdge::Rising => {
-                                exti.rtsr1().modify(|_, w| w.[<rt $i>]().enabled());
-                            },
-                            SignalEdge::Falling => {
-                                exti.ftsr1().modify(|_, w| w.[<ft $i>]().enabled());
-                            },
-                            SignalEdge::Both => {
-                                exti.rtsr1().modify(|_, w| w.[<rt $i>]().enabled());
-                                exti.ftsr1().modify(|_, w| w.[<ft $i>]().enabled());
-                            }
-                        }
+                impl<MODE> embedded_hal::digital::ErrorType for $PXi<MODE> {
+                    type Error = core::convert::Infallible;
+                }
+
+                impl<MODE> embedded_hal::digital::InputPin for $PXi<Input<MODE>> {
+                    #[allow(unsafe_code)]
+                    fn is_high(&mut self) -> Result<bool, Self::Error> {
+                        let rb = unsafe { &(*$GPIO::ptr()) };
+                        Ok(rb.idr().read().[<id $i>]().is_high())
+                    }
+
+                    fn is_low(&mut self) -> Result<bool, Self::Error> {
+                        self.is_high().map(|v| !v)
+                    }
+                }
+
+                #[allow(unsafe_code)]
+                impl<MODE> embedded_hal::digital::OutputPin for $PXi<Output<MODE>> {
+                    fn set_high(&mut self) -> Result<(), Self::Error> {
+                        let rb = unsafe { &(*$GPIO::ptr()) };
+                        rb.bsrr().write(|w| w.[<bs $i>]().set_());
+                        Ok(())
+                    }
+
+                    fn set_low(&mut self) -> Result<(), Self::Error> {
+                        let rb = unsafe { &(*$GPIO::ptr()) };
+                        rb.bsrr().write(|w| w.[<br $i>]().reset());
+                        Ok(())
+                    }
+                }
+
+                impl<MODE> embedded_hal::digital::StatefulOutputPin for $PXi<Output<MODE>> {
+                    #[allow(unsafe_code)]
+                    fn is_set_high(&mut self) -> Result<bool, Self::Error> {
+                        let rb = unsafe { &(*$GPIO::ptr()) };
+                        Ok(rb.odr().read().[<od $i>]().is_high())
+                    }
+
+                    fn is_set_low(&mut self) -> Result<bool, Self::Error> {
+                        self.is_set_high().map(|v| !v)
                     }
                 }
             )+
@@ -317,7 +457,6 @@ macro_rules! gpio {
 }
 
 gpio!(GPIOA, pa, [
-    // Pin: (pin, default_mode, bits...)
     PA0:  (0,  Analog, afrl, exticr1, exti0),
     PA1:  (1,  Analog, afrl, exticr1, exti1),
     PA2:  (2,  Analog, afrl, exticr1, exti2),
@@ -337,7 +476,6 @@ gpio!(GPIOA, pa, [
 ]);
 
 gpio!(GPIOB, pb, [
-    // Pin: (pin, default_mode, bits...)
     PB0:  (0,  Analog, afrl, exticr1, exti0),
     PB1:  (1,  Analog, afrl, exticr1, exti1),
     PB2:  (2,  Analog, afrl, exticr1, exti2),
@@ -357,7 +495,6 @@ gpio!(GPIOB, pb, [
 ]);
 
 gpio!(GPIOC, pc, [
-    // Pin: (pin, default_mode, bits...)
     PC0:  (0,  Analog, afrl, exticr1, exti0),
     PC1:  (1,  Analog, afrl, exticr1, exti1),
     PC2:  (2,  Analog, afrl, exticr1, exti2),
@@ -377,7 +514,6 @@ gpio!(GPIOC, pc, [
 ]);
 
 gpio!(GPIOD, pd, [
-    // Pin: (pin, default_mode, bits...)
     PD0:  (0,  Analog, afrl, exticr1, exti0),
     PD1:  (1,  Analog, afrl, exticr1, exti1),
     PD2:  (2,  Analog, afrl, exticr1, exti2),
@@ -396,24 +532,79 @@ gpio!(GPIOD, pd, [
     PD15: (15, Analog, afrh, exticr4, exti15),
 ]);
 
-// GPIOE can't be used as EXTI interrupt source
 #[cfg(feature = "stm32g0b1")]
 gpio!(GPIOE, pe, [
-    // Pin: (pin, default_mode, bits...)
-    PE0:  (0,  Analog, afrl),
-    PE1:  (1,  Analog, afrl),
-    PE2:  (2,  Analog, afrl),
-    PE3:  (3,  Analog, afrl),
-    PE4:  (4,  Analog, afrl),
-    PE5:  (5,  Analog, afrl),
-    PE6:  (6,  Analog, afrl),
-    PE7:  (7,  Analog, afrl),
-    PE8:  (8,  Analog, afrh),
-    PE9:  (9,  Analog, afrh),
-    PE10: (10, Analog, afrh),
-    PE11: (11, Analog, afrh),
-    PE12: (12, Analog, afrh),
-    PE13: (13, Analog, afrh),
-    PE14: (14, Analog, afrh),
-    PE15: (15, Analog, afrh),
+    PE0:  (0,  Analog, afrl, exticr1, exti0),
+    PE1:  (1,  Analog, afrl, exticr1, exti1),
+    PE2:  (2,  Analog, afrl, exticr1, exti2),
+    PE3:  (3,  Analog, afrl, exticr1, exti3),
+    PE4:  (4,  Analog, afrl, exticr2, exti4),
+    PE5:  (5,  Analog, afrl, exticr2, exti5),
+    PE6:  (6,  Analog, afrl, exticr2, exti6),
+    PE7:  (7,  Analog, afrl, exticr2, exti7),
+    PE8:  (8,  Analog, afrh, exticr3, exti8),
+    PE9:  (9,  Analog, afrh, exticr3, exti9),
+    PE10: (10, Analog, afrh, exticr3, exti10),
+    PE11: (11, Analog, afrh, exticr3, exti11),
+    PE12: (12, Analog, afrh, exticr4, exti12),
+    PE13: (13, Analog, afrh, exticr4, exti13),
+    PE14: (14, Analog, afrh, exticr4, exti14),
+    PE15: (15, Analog, afrh, exticr4, exti15),
 ]);
+
+gpio!(GPIOF, pf, [
+    PF0:  (0,  Analog, afrl, exticr1, exti0),
+    PF1:  (1,  Analog, afrl, exticr1, exti1),
+    PF2:  (2,  Analog, afrl, exticr1, exti2),
+    PF3:  (3,  Analog, afrl, exticr1, exti3),
+    PF4:  (4,  Analog, afrl, exticr2, exti4),
+    PF5:  (5,  Analog, afrl, exticr2, exti5),
+    PF6:  (6,  Analog, afrl, exticr2, exti6),
+    PF7:  (7,  Analog, afrl, exticr2, exti7),
+    PF8:  (8,  Analog, afrh, exticr3, exti8),
+    PF9:  (9,  Analog, afrh, exticr3, exti9),
+    PF10: (10, Analog, afrh, exticr3, exti10),
+    PF11: (11, Analog, afrh, exticr3, exti11),
+    PF12: (12, Analog, afrh, exticr4, exti12),
+    PF13: (13, Analog, afrh, exticr4, exti13),
+    PF14: (14, Analog, afrh, exticr4, exti14),
+    PF15: (15, Analog, afrh, exticr4, exti15),
+]);
+
+#[cfg(test)]
+mod test {
+    use super::marker::AF;
+    use super::*;
+
+    #[test]
+    fn test_alternate_function_mapping() {
+        assert_eq!(
+            ALTERNATE_FUNCTION::from(AltFunction::AF0),
+            <Alternate<0> as AF>::VARIANT
+        );
+        assert_eq!(
+            ALTERNATE_FUNCTION::from(AltFunction::AF4),
+            <Alternate<4, OpenDrain> as AF>::VARIANT
+        );
+        assert_eq!(
+            ALTERNATE_FUNCTION::from(AltFunction::AF7),
+            <Alternate<7> as AF>::VARIANT
+        );
+
+        #[cfg(feature = "stm32g0b1")]
+        {
+            assert_eq!(
+                ALTERNATE_FUNCTION::from(AltFunction::AF8),
+                <Alternate<8, OpenDrain> as AF>::VARIANT
+            );
+            assert_eq!(
+                ALTERNATE_FUNCTION::from(AltFunction::AF9),
+                <Alternate<9> as AF>::VARIANT
+            );
+            assert_eq!(
+                ALTERNATE_FUNCTION::from(AltFunction::AF10),
+                <Alternate<10> as AF>::VARIANT
+            );
+        }
+    }
+}
