@@ -54,8 +54,47 @@ pub struct LptimCounter<TIM, STATE> {
     state: PhantomData<STATE>,
 }
 
+macro_rules! lptim_encoder_arm {
+    (is_pending, has_encoder, $v:ident, DirectionDown) => {
+        $v.down().bit_is_set()
+    };
+    (is_pending, has_encoder, $v:ident, DirectionUp) => {
+        $v.up().bit_is_set()
+    };
+    (is_pending, no_encoder, $v:ident, $dir:ident) => {
+        false
+    };
+    (unpend, has_encoder, $w:ident, DirectionDown) => {
+        $w.downcf().set_bit()
+    };
+    (unpend, has_encoder, $w:ident, DirectionUp) => {
+        $w.upcf().set_bit()
+    };
+    (unpend, no_encoder, $w:ident, $dir:ident) => {
+        $w
+    };
+    (listen, has_encoder, $w:ident, DirectionDown) => {
+        $w.downie().set_bit()
+    };
+    (listen, has_encoder, $w:ident, DirectionUp) => {
+        $w.upie().set_bit()
+    };
+    (listen, no_encoder, $w:ident, $dir:ident) => {
+        $w
+    };
+    (unlisten, has_encoder, $w:ident, DirectionDown) => {
+        $w.downie().clear_bit()
+    };
+    (unlisten, has_encoder, $w:ident, DirectionUp) => {
+        $w.upie().clear_bit()
+    };
+    (unlisten, no_encoder, $w:ident, $dir:ident) => {
+        $w
+    };
+}
+
 macro_rules! low_power_timer {
-    ($TIM:ident) => {
+    ($TIM:ident, $enc:ident) => {
         impl LptimExt for $TIM {
             fn constrain(self) -> LowPowerTimer<Self> {
                 LowPowerTimer { timer: self }
@@ -148,8 +187,12 @@ macro_rules! low_power_timer {
             pub fn is_pending(&self, event: LptimEvent) -> bool {
                 let v = self.timer.isr().read();
                 match event {
-                    LptimEvent::DirectionDown => v.down().bit_is_set(),
-                    LptimEvent::DirectionUp => v.up().bit_is_set(),
+                    LptimEvent::DirectionDown => {
+                        lptim_encoder_arm!(is_pending, $enc, v, DirectionDown)
+                    }
+                    LptimEvent::DirectionUp => {
+                        lptim_encoder_arm!(is_pending, $enc, v, DirectionUp)
+                    }
                     LptimEvent::ArrOk => v.arrok().bit_is_set(),
                     LptimEvent::CmpOk => v.cmpok().bit_is_set(),
                     LptimEvent::ExtTrig => v.exttrig().bit_is_set(),
@@ -161,8 +204,10 @@ macro_rules! low_power_timer {
             /// Clears pending event.
             pub fn unpend(&self, event: LptimEvent) {
                 self.timer.icr().write(|w| match event {
-                    LptimEvent::DirectionDown => w.downcf().set_bit(),
-                    LptimEvent::DirectionUp => w.upcf().set_bit(),
+                    LptimEvent::DirectionDown => {
+                        lptim_encoder_arm!(unpend, $enc, w, DirectionDown)
+                    }
+                    LptimEvent::DirectionUp => lptim_encoder_arm!(unpend, $enc, w, DirectionUp),
                     LptimEvent::ArrOk => w.arrokcf().set_bit(),
                     LptimEvent::CmpOk => w.cmpokcf().set_bit(),
                     LptimEvent::ExtTrig => w.exttrigcf().set_bit(),
@@ -190,8 +235,10 @@ macro_rules! low_power_timer {
 
             pub fn listen(&self, event: LptimEvent) {
                 self.timer.ier().modify(|_, w| match event {
-                    LptimEvent::DirectionDown => w.downie().set_bit(),
-                    LptimEvent::DirectionUp => w.upie().set_bit(),
+                    LptimEvent::DirectionDown => {
+                        lptim_encoder_arm!(listen, $enc, w, DirectionDown)
+                    }
+                    LptimEvent::DirectionUp => lptim_encoder_arm!(listen, $enc, w, DirectionUp),
                     LptimEvent::ArrOk => w.arrokie().set_bit(),
                     LptimEvent::CmpOk => w.cmpokie().set_bit(),
                     LptimEvent::ExtTrig => w.exttrigie().set_bit(),
@@ -202,8 +249,12 @@ macro_rules! low_power_timer {
 
             pub fn unlisten(&self, event: LptimEvent) {
                 self.timer.ier().modify(|_, w| match event {
-                    LptimEvent::DirectionDown => w.downie().clear_bit(),
-                    LptimEvent::DirectionUp => w.upie().clear_bit(),
+                    LptimEvent::DirectionDown => {
+                        lptim_encoder_arm!(unlisten, $enc, w, DirectionDown)
+                    }
+                    LptimEvent::DirectionUp => {
+                        lptim_encoder_arm!(unlisten, $enc, w, DirectionUp)
+                    }
                     LptimEvent::ArrOk => w.arrokie().clear_bit(),
                     LptimEvent::CmpOk => w.cmpokie().clear_bit(),
                     LptimEvent::ExtTrig => w.exttrigie().clear_bit(),
@@ -215,5 +266,5 @@ macro_rules! low_power_timer {
     };
 }
 
-low_power_timer!(LPTIM1);
-low_power_timer!(LPTIM2);
+low_power_timer!(LPTIM1, has_encoder);
+low_power_timer!(LPTIM2, no_encoder);
