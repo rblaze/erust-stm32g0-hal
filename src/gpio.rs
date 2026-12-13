@@ -409,7 +409,7 @@ macro_rules! gpio {
                 }
 
                 impl<MODE> embedded_hal::digital::ErrorType for $PXi<MODE> {
-                    type Error = core::convert::Infallible;
+                    type Error = !;
                 }
 
                 impl<MODE> embedded_hal::digital::InputPin for $PXi<Input<MODE>> {

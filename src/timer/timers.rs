@@ -189,7 +189,7 @@ pub struct PwmPin<'a, TIM, CH> {
 }
 
 impl<TIM, CH> embedded_hal::pwm::ErrorType for PwmPin<'_, TIM, CH> {
-    type Error = core::convert::Infallible;
+    type Error = !;
 }
 
 macro_rules! pwm {
