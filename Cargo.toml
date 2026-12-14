@@ -15,11 +15,10 @@ fugit = "0.6"
 paste = "1"
 thiserror = { version = "2", default-features = false }
 usb-device = { version = "0.3", optional = true }
-vcell = { version = "0.1", optional = true }
 
 [dev-dependencies]
 critical-section = { version = "1", features = ["std"] }
 
 [features]
 stm32g071 = ["stm32g0/stm32g071"]
-stm32g0b1 = ["stm32g0/stm32g0b1", "dep:bitfield", "dep:usb-device", "dep:vcell"]
+stm32g0b1 = ["stm32g0/stm32g0b1", "dep:bitfield", "dep:usb-device"]

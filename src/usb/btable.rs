@@ -18,6 +18,7 @@ bitfield! {
 
 impl TxEntry {
     pub fn new(addr: usize) -> Self {
+        debug_assert!(addr <= usize::from(u16::MAX) && addr.is_multiple_of(4));
         Self(addr as u32)
     }
 }
@@ -48,6 +49,7 @@ bitfield! {
 
 impl RxEntry {
     pub fn new(addr: usize, block_size: RxBlockSize, num_blocks: usize) -> Self {
+        debug_assert!(addr <= usize::from(u16::MAX) && addr.is_multiple_of(4));
         debug_assert!(num_blocks <= 0b11111);
         Self(((block_size as u32) << 31) | ((num_blocks as u32) << 26) | (addr as u32))
     }
@@ -69,13 +71,13 @@ mod test {
 
     #[test]
     fn test_large_rx_entry() {
-        let rx_buffer = RxEntry::new(0x222, RxBlockSize::Size32, 6);
+        let rx_buffer = RxEntry::new(0x220, RxBlockSize::Size32, 6);
 
-        assert_eq!(rx_buffer.0, 0x98000222);
+        assert_eq!(rx_buffer.0, 0x9800_0220);
         assert!(rx_buffer.is_32byte_block());
         assert_eq!(rx_buffer.num_blocks(), 6);
         assert_eq!(rx_buffer.rx_count(), 0);
-        assert_eq!(rx_buffer.rx_addr(), 0x222);
+        assert_eq!(rx_buffer.rx_addr(), 0x220);
     }
 
     #[test]

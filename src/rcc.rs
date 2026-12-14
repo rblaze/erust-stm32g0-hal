@@ -87,6 +87,12 @@ impl Rcc {
         self.rcc.cr().modify(|_, w| w.hsi48on().disabled());
     }
 
+    /// Selects `HSI48` (`48 MHz`) as the independent `USB` kernel clock in `RCC_CCIPR2`.
+    #[cfg(feature = "stm32g0b1")]
+    pub(crate) fn select_usb_hsi48(&mut self) {
+        self.rcc.ccipr2().modify(|_, w| w.usbsel().hsi48());
+    }
+
     /// Returns the configured `SYSCLK` (and `HCLK`/`PCLK`) frequency.
     #[must_use]
     pub fn sysclk(&self) -> KilohertzU32 {

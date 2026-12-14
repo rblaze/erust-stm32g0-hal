@@ -5,27 +5,28 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 
 use usb_device::{Result, UsbError};
-use vcell::VolatileCell;
 
-/// Packet memory word size
+/// Packet memory word size in bytes (`USBSRAM` requires 32-bit word accesses, RM0444 §37.7.1).
 const WORD_SIZE: usize = core::mem::size_of::<u32>();
-/// Buffer descriptors size per endpoint
+
+/// Buffer descriptor table stride per endpoint (`CHEP_TXRXBD_n` + `CHEP_RXTXBD_n`).
 const BTABLE_ENTRY_SIZE: usize = core::mem::size_of::<TxEntry>() + core::mem::size_of::<RxEntry>();
 
-/// USB rx/tx buffer allocator
+/// Maximum USB Full-Speed packet payload representable in 10-bit `COUNT_TX` / `COUNT_RX`
+/// and `BLSIZE = 1, NUM_BLOCK = 31` (RM0444 Table 239).
+const MAX_PACKET_BYTES: usize = 1023;
+
+/// Linear bump allocator for `USBSRAM` packet buffer memory.
 #[derive(Debug)]
 pub(super) struct Allocator<USB> {
-    /// Total available memory
     total_bytes: usize,
-    /// Next available memory offset
     next_free_byte: usize,
     marker: PhantomData<USB>,
 }
 
 impl<USB> Allocator<USB> {
     pub fn new(packet_memory_bytes: usize) -> Self {
-        // First `MAX_ENDPOINTS * 8` bytes are reserved for buffer descriptor table.
-        // The remaining memory is available for buffers.
+        // Reserve the leading `MAX_ENDPOINTS * 8` bytes for the buffer descriptor table.
         Self {
             total_bytes: packet_memory_bytes,
             next_free_byte: MAX_ENDPOINTS * BTABLE_ENTRY_SIZE,
@@ -33,229 +34,247 @@ impl<USB> Allocator<USB> {
         }
     }
 
-    /// Allocates buffer. Returns the buffer offset or error.
+    /// Allocates a 4-byte-aligned region large enough for `num_bytes` rounded up to 32-bit words,
+    /// returning its byte offset from the start of packet memory.
     pub fn alloc(&mut self, num_bytes: usize) -> Result<usize> {
-        // Precondition: buffers always start at 4-byte boundary.
-        debug_assert!(self.next_free_byte.is_multiple_of(4));
+        debug_assert!(self.next_free_byte.is_multiple_of(WORD_SIZE));
 
-        if self.next_free_byte + num_bytes > self.total_bytes {
+        let padded = num_bytes
+            .checked_next_multiple_of(WORD_SIZE)
+            .ok_or(UsbError::EndpointMemoryOverflow)?;
+        let next_free = self
+            .next_free_byte
+            .checked_add(padded)
+            .ok_or(UsbError::EndpointMemoryOverflow)?;
+        if next_free > self.total_bytes {
             return Err(UsbError::EndpointMemoryOverflow);
         }
 
         let offset = self.next_free_byte;
-        self.next_free_byte += num_bytes.next_multiple_of(4);
+        self.next_free_byte = next_free;
 
         Ok(offset)
     }
 }
 
+/// Endpoint transmit buffer backed by volatile 32-bit `USBSRAM` words.
 pub(super) struct TxBuffer<USB> {
-    mem: &'static [VolatileCell<u32>],
-    tx_entry: &'static VolatileCell<TxEntry>,
+    mem: *mut u32,
+    len_words: usize,
+    tx_entry: *mut TxEntry,
     marker: PhantomData<USB>,
 }
 
 #[allow(unsafe_code)]
 unsafe impl<USB> Send for TxBuffer<USB> {}
 
+#[allow(unsafe_code)]
 impl<USB> Debug for TxBuffer<USB> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TxBuffer")
-            .field("ptr", &self.mem.as_ptr())
-            .field("len_words", &self.mem.len())
-            .field("tx_entry", &self.tx_entry.get())
+            .field("ptr", &self.mem)
+            .field("len_words", &self.len_words)
+            .field("tx_entry", &unsafe { self.tx_entry.read_volatile() })
             .finish()
     }
 }
 
 impl<USB> PartialEq for TxBuffer<USB> {
     fn eq(&self, other: &Self) -> bool {
-        self.mem.as_ptr() == other.mem.as_ptr() && self.mem.len() == other.mem.len()
+        core::ptr::eq(self.mem, other.mem) && self.len_words == other.len_words
     }
 }
 
+#[allow(unsafe_code)]
 impl<USB> TxBuffer<USB> {
-    #[allow(unsafe_code)]
-    pub fn new(
+    /// Allocates an `IN` packet buffer for endpoint slot `index` inside `packet_memory` and
+    /// initializes its `CHEP_TXRXBD_n` descriptor entry.
+    ///
+    /// # Safety
+    ///
+    /// - `packet_memory` must point to a 4-byte-aligned writable buffer of at least
+    ///   `allocator.total_bytes` bytes that outlives the returned `TxBuffer`.
+    /// - `index` must be `< MAX_ENDPOINTS` and no live Rust references may alias the descriptor
+    ///   entry or allocated buffer words while `TxBuffer` methods execute.
+    pub unsafe fn new(
         allocator: &mut Allocator<USB>,
         index: usize,
         num_bytes: usize,
-        packet_memory: *const (),
+        packet_memory: *mut (),
     ) -> Result<Self> {
-        if num_bytes > 1023 {
-            // tx_count has only 10 bits
+        if num_bytes > MAX_PACKET_BYTES {
             return Err(UsbError::Unsupported);
         }
 
-        let btable = packet_memory as *const VolatileCell<TxEntry>;
-        let btable_entry = btable.wrapping_add(index * 2);
+        debug_assert!(index < MAX_ENDPOINTS);
+        debug_assert!((packet_memory as usize).is_multiple_of(WORD_SIZE));
 
-        let buffer_memory = packet_memory as *const VolatileCell<u32>;
         let buffer_words = num_bytes.div_ceil(WORD_SIZE);
         let buffer_offset = allocator.alloc(num_bytes)?;
-        // Buffers must be word-aligned
-        debug_assert!(buffer_offset % WORD_SIZE == 0);
+        debug_assert!(buffer_offset.is_multiple_of(WORD_SIZE));
 
-        let tx_entry = unsafe { &(*btable_entry) };
-        tx_entry.set(TxEntry::new(buffer_offset));
+        let tx_entry = packet_memory.cast::<TxEntry>().wrapping_add(index * 2);
+        unsafe {
+            tx_entry.write_volatile(TxEntry::new(buffer_offset));
+        }
+
+        let mem = packet_memory
+            .cast::<u32>()
+            .wrapping_add(buffer_offset / WORD_SIZE);
 
         Ok(Self {
-            mem: unsafe {
-                core::slice::from_raw_parts(
-                    buffer_memory.wrapping_add(buffer_offset / WORD_SIZE),
-                    buffer_words,
-                )
-            },
+            mem,
+            len_words: buffer_words,
             tx_entry,
             marker: PhantomData,
         })
     }
-}
 
-impl<USB> TxBuffer<USB> {
     pub fn write(&self, data: &[u8]) -> Result<usize> {
-        if data.len() > self.mem.len() * WORD_SIZE {
+        if data.len() > self.len_words * WORD_SIZE || data.len() > MAX_PACKET_BYTES {
             return Err(UsbError::BufferOverflow);
         }
 
-        let mut index = 0;
         let (chunks, remainder) = data.as_chunks::<WORD_SIZE>();
 
-        for chunk in chunks {
+        for (index, chunk) in chunks.iter().enumerate() {
             let word = u32::from_ne_bytes(*chunk);
-            self.mem[index].set(word);
-            index += 1;
+            unsafe {
+                self.mem.add(index).write_volatile(word);
+            }
         }
 
         if !remainder.is_empty() {
             let mut word_bytes = [0u8; WORD_SIZE];
             word_bytes[..remainder.len()].copy_from_slice(remainder);
             let word = u32::from_ne_bytes(word_bytes);
-            self.mem[index].set(word);
+            unsafe {
+                self.mem.add(chunks.len()).write_volatile(word);
+            }
         }
 
-        let mut tx = self.tx_entry.get();
-        tx.set_tx_count(data.len() as _);
-        self.tx_entry.set(tx);
+        unsafe {
+            let mut tx = self.tx_entry.read_volatile();
+            tx.set_tx_count(data.len() as u16);
+            self.tx_entry.write_volatile(tx);
+        }
 
         Ok(data.len())
     }
 
     #[cfg(test)]
     fn as_ptr(&self) -> *const () {
-        self.mem.as_ptr() as _
+        self.mem.cast::<()>()
     }
 
     #[cfg(test)]
     fn len_in_bytes(&self) -> usize {
-        self.mem.len() * WORD_SIZE
+        self.len_words * WORD_SIZE
     }
 }
 
+/// Endpoint receive buffer backed by volatile 32-bit `USBSRAM` words.
 pub(super) struct RxBuffer<USB> {
-    mem: &'static [VolatileCell<u32>],
-    rx_entry: &'static VolatileCell<RxEntry>,
+    mem: *mut u32,
+    len_words: usize,
+    rx_entry: *mut RxEntry,
     marker: PhantomData<USB>,
 }
 
 #[allow(unsafe_code)]
 unsafe impl<USB> Send for RxBuffer<USB> {}
 
+#[allow(unsafe_code)]
 impl<USB> Debug for RxBuffer<USB> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RxBuffer")
-            .field("ptr", &self.mem.as_ptr())
-            .field("len_words", &self.mem.len())
-            .field("rx_entry", &self.rx_entry.get())
+            .field("ptr", &self.mem)
+            .field("len_words", &self.len_words)
+            .field("rx_entry", &unsafe { self.rx_entry.read_volatile() })
             .finish()
     }
 }
 
 impl<USB> PartialEq for RxBuffer<USB> {
     fn eq(&self, other: &Self) -> bool {
-        self.mem.as_ptr() == other.mem.as_ptr() && self.mem.len() == other.mem.len()
+        core::ptr::eq(self.mem, other.mem) && self.len_words == other.len_words
     }
 }
 
+#[allow(unsafe_code)]
 impl<USB> RxBuffer<USB> {
-    #[allow(unsafe_code)]
-    pub fn new(
+    /// Allocates an `OUT` packet buffer for endpoint slot `index` inside `packet_memory` and
+    /// initializes its `CHEP_RXTXBD_n` descriptor entry.
+    ///
+    /// # Safety
+    ///
+    /// - `packet_memory` must point to a 4-byte-aligned writable buffer of at least
+    ///   `allocator.total_bytes` bytes that outlives the returned `RxBuffer`.
+    /// - `index` must be `< MAX_ENDPOINTS` and no live Rust references may alias the descriptor
+    ///   entry or allocated buffer words while `RxBuffer` methods execute.
+    pub unsafe fn new(
         allocator: &mut Allocator<USB>,
         index: usize,
         num_bytes: usize,
-        packet_memory: *const (),
+        packet_memory: *mut (),
     ) -> Result<Self> {
-        let btable = packet_memory as *const VolatileCell<RxEntry>;
-        let btable_entry = btable.wrapping_add(index * 2 + 1);
+        // RM0444 Table 239: `BLSIZE = 0, NUM_BLOCK = 0` is forbidden ("Not allowed") and
+        // `COUNT_RX[9:0]` / `BLSIZE = 1, NUM_BLOCK = 31` cap USB Full-Speed payloads at 1023 bytes.
+        if num_bytes == 0 || num_bytes > MAX_PACKET_BYTES {
+            return Err(UsbError::Unsupported);
+        }
 
-        let block_size = if num_bytes > 62 {
-            RxBlockSize::Size32
+        debug_assert!(index < MAX_ENDPOINTS);
+        debug_assert!((packet_memory as usize).is_multiple_of(WORD_SIZE));
+
+        let (block_size, alloc_blocks, alloc_bytes) = if num_bytes > 62 {
+            // RM0444 Table 239: 0 blocks = 32 B, 1 block = 64 B, ..., 31 blocks = 1023 B (1024 B reserved).
+            let blocks = (num_bytes - 1) / 32;
+            (RxBlockSize::Size32, blocks, (blocks + 1) * 32)
         } else {
-            RxBlockSize::Size2
-        };
-        let alloc_blocks = if block_size == RxBlockSize::Size32 {
-            // 0 blocks = 32 bytes, 1 block = 64 bytes, 3 blocks = 96 bytes, etc
-            // See RM0444, table 228
-            (num_bytes - 1) / 32
-        } else {
-            num_bytes.div_ceil(2)
-        };
-        let alloc_bytes = if block_size == RxBlockSize::Size32 {
-            (alloc_blocks + 1) * 32
-        } else {
-            alloc_blocks * 2
+            let blocks = num_bytes.div_ceil(2);
+            (RxBlockSize::Size2, blocks, blocks * 2)
         };
 
-        let buffer_memory = packet_memory as *const VolatileCell<u32>;
         let buffer_words = alloc_bytes.div_ceil(WORD_SIZE);
         let buffer_offset = allocator.alloc(alloc_bytes)?;
-        // Buffers must be word-aligned
-        debug_assert!(buffer_offset % WORD_SIZE == 0);
+        debug_assert!(buffer_offset.is_multiple_of(WORD_SIZE));
 
-        let rx_entry = unsafe { &(*btable_entry) };
-        rx_entry.set(RxEntry::new(buffer_offset, block_size, alloc_blocks));
+        let rx_entry = packet_memory.cast::<RxEntry>().wrapping_add(index * 2 + 1);
+        unsafe {
+            rx_entry.write_volatile(RxEntry::new(buffer_offset, block_size, alloc_blocks));
+        }
+
+        let mem = packet_memory
+            .cast::<u32>()
+            .wrapping_add(buffer_offset / WORD_SIZE);
 
         Ok(Self {
-            mem: unsafe {
-                core::slice::from_raw_parts(
-                    buffer_memory.wrapping_add(buffer_offset / WORD_SIZE),
-                    buffer_words,
-                )
-            },
+            mem,
+            len_words: buffer_words,
             rx_entry,
             marker: PhantomData,
         })
     }
-}
 
-impl<USB> RxBuffer<USB> {
     pub fn read(&self, data: &mut [u8]) -> Result<usize> {
-        let rx = self.rx_entry.get();
+        let rx = unsafe { self.rx_entry.read_volatile() };
         let bytes_read = rx.rx_count() as usize;
-        if bytes_read > data.len() {
+        if bytes_read > data.len() || bytes_read > self.len_words * WORD_SIZE {
             return Err(UsbError::BufferOverflow);
         }
 
-        for index in 0..bytes_read / WORD_SIZE {
-            // Buffers are safe to read as u32
-            let [b1, b2, b3, b4] = self.mem[index].get().to_ne_bytes();
-            data[index * 4] = b1;
-            data[index * 4 + 1] = b2;
-            data[index * 4 + 2] = b3;
-            data[index * 4 + 3] = b4;
+        let full_words = bytes_read / WORD_SIZE;
+        for index in 0..full_words {
+            let word = unsafe { self.mem.add(index).read_volatile() };
+            data[index * WORD_SIZE..(index + 1) * WORD_SIZE].copy_from_slice(&word.to_ne_bytes());
         }
 
         let remainder = bytes_read % WORD_SIZE;
         if remainder != 0 {
-            // Still safe to read the whole word.
-            let [b1, b2, b3, _] = self.mem[bytes_read / WORD_SIZE].get().to_ne_bytes();
-            data[bytes_read - remainder] = b1;
-            if remainder > 1 {
-                data[bytes_read - remainder + 1] = b2;
-            }
-            if remainder > 2 {
-                data[bytes_read - remainder + 2] = b3;
-            }
+            let word = unsafe { self.mem.add(full_words).read_volatile() };
+            let word_bytes = word.to_ne_bytes();
+            data[full_words * WORD_SIZE..bytes_read].copy_from_slice(&word_bytes[..remainder]);
         }
 
         Ok(bytes_read)
@@ -263,24 +282,39 @@ impl<USB> RxBuffer<USB> {
 
     #[cfg(test)]
     fn as_ptr(&self) -> *const () {
-        self.mem.as_ptr() as _
+        self.mem.cast::<()>()
     }
 
     #[cfg(test)]
     fn len_in_bytes(&self) -> usize {
-        self.mem.len() * WORD_SIZE
+        self.len_words * WORD_SIZE
     }
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod test {
     use super::*;
 
+    const MEMORY_SIZE: usize = 2048;
     const BTABLE_SIZE: usize = MAX_ENDPOINTS * BTABLE_ENTRY_SIZE;
+
+    #[repr(C, align(4))]
+    struct AlignedMemory([u8; MEMORY_SIZE]);
+
+    impl AlignedMemory {
+        const fn new() -> Self {
+            Self([0u8; MEMORY_SIZE])
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut () {
+            self.0.as_mut_ptr().cast::<()>()
+        }
+    }
 
     #[test]
     fn test_allocations() {
-        let mut allocator = Allocator::<()>::new(2048);
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
 
         let buffer1 = allocator.alloc(5);
         assert_eq!(buffer1, Ok(BTABLE_SIZE));
@@ -294,10 +328,10 @@ mod test {
 
     #[test]
     fn test_allocations_overflow() {
-        let mut allocator = Allocator::<()>::new(2048);
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
 
-        // Buffer descriptor table takes 64 bytes, allocations another 1512 bytes.
-        // 2048 - 64 - 1000 - 504 = 480, third allocation shouldn't fit.
+        // Buffer descriptor table takes 64 bytes, allocations another 1504 bytes.
+        // 2048 - 64 - 1000 - 504 = 480, third allocation of 481 (padded to 484) must overflow.
         allocator
             .alloc(1000)
             .expect("allocation unexpectedly failed");
@@ -305,235 +339,253 @@ mod test {
             .alloc(501)
             .expect("allocation unexpectedly failed");
 
-        let alloc_result = allocator.alloc(481);
         assert_eq!(
-            alloc_result,
+            allocator.alloc(481),
             Err(UsbError::EndpointMemoryOverflow),
             "allocation didn't overflow"
+        );
+        assert_eq!(
+            allocator.alloc(usize::MAX),
+            Err(UsbError::EndpointMemoryOverflow)
         );
 
         let buffer = allocator.alloc(480);
         assert_eq!(buffer, Ok(BTABLE_SIZE + 1000 + 504));
+
+        // Zero free bytes left; even a 1-byte allocation must fail rather than spill past 2048.
+        assert_eq!(allocator.alloc(1), Err(UsbError::EndpointMemoryOverflow));
+    }
+
+    #[test]
+    fn test_buffer_size_bounds() {
+        let mut memory = AlignedMemory::new();
+        let packet_memory = memory.as_mut_ptr();
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
+
+        // Zero-length RxBuffer is forbidden by RM0444 Table 239 (`BLSIZE = 0, NUM_BLOCK = 0`).
+        assert_eq!(
+            unsafe { RxBuffer::new(&mut allocator, 0, 0, packet_memory) },
+            Err(UsbError::Unsupported)
+        );
+        // Payloads > 1023 exceed 10-bit `COUNT_RX` / `COUNT_TX` and `NUM_BLOCK[4:0]`.
+        assert_eq!(
+            unsafe { RxBuffer::new(&mut allocator, 0, 1024, packet_memory) },
+            Err(UsbError::Unsupported)
+        );
+        assert_eq!(
+            unsafe { RxBuffer::new(&mut allocator, 0, usize::MAX, packet_memory) },
+            Err(UsbError::Unsupported)
+        );
+        assert_eq!(
+            unsafe { TxBuffer::new(&mut allocator, 0, 1024, packet_memory) },
+            Err(UsbError::Unsupported)
+        );
     }
 
     #[test]
     fn test_tx_buffer_allocations() {
-        let memory = [0u8; 2048];
-        let packet_memory = memory.as_ptr() as *const ();
-        let btable_start = packet_memory as *const VolatileCell<TxEntry>;
-        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2) as *const ();
-        let mut allocator = Allocator::<()>::new(memory.len());
+        let mut memory = AlignedMemory::new();
+        let packet_memory = memory.as_mut_ptr();
+        let btable_start = packet_memory.cast::<TxEntry>();
+        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2).cast::<()>() as *const ();
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
 
-        let buffer1 = TxBuffer::new(&mut allocator, 0, 5, packet_memory).unwrap();
+        let buffer1 = unsafe { TxBuffer::new(&mut allocator, 0, 5, packet_memory).unwrap() };
         assert_eq!(buffer1.as_ptr(), alloc_start);
         assert_eq!(buffer1.len_in_bytes(), 8);
-        assert_eq!(buffer1.tx_entry as *const _, btable_start);
+        assert_eq!(buffer1.tx_entry, btable_start);
 
-        let buffer2 = TxBuffer::new(&mut allocator, 2, 470, packet_memory).unwrap();
+        let buffer2 = unsafe { TxBuffer::new(&mut allocator, 2, 470, packet_memory).unwrap() };
         assert_eq!(buffer2.as_ptr(), alloc_start.wrapping_byte_add(8));
         assert_eq!(buffer2.len_in_bytes(), 472);
-        assert_eq!(buffer2.tx_entry as *const _, btable_start.wrapping_add(4));
+        assert_eq!(buffer2.tx_entry, btable_start.wrapping_add(4));
 
-        let buffer3 = TxBuffer::new(&mut allocator, 1, 59, packet_memory).unwrap();
+        let buffer3 = unsafe { TxBuffer::new(&mut allocator, 1, 59, packet_memory).unwrap() };
         assert_eq!(buffer3.as_ptr(), alloc_start.wrapping_byte_add(8 + 472));
         assert_eq!(buffer3.len_in_bytes(), 60);
-        assert_eq!(buffer3.tx_entry as *const _, btable_start.wrapping_add(2));
+        assert_eq!(buffer3.tx_entry, btable_start.wrapping_add(2));
 
-        let buffer4 = TxBuffer::new(&mut allocator, 3, 600, packet_memory).unwrap();
+        let buffer4 = unsafe { TxBuffer::new(&mut allocator, 3, 600, packet_memory).unwrap() };
         assert_eq!(
             buffer4.as_ptr(),
             alloc_start.wrapping_byte_add(8 + 472 + 60)
         );
         assert_eq!(buffer4.len_in_bytes(), 600);
-        assert_eq!(buffer4.tx_entry as *const _, btable_start.wrapping_add(6));
+        assert_eq!(buffer4.tx_entry, btable_start.wrapping_add(6));
     }
 
     #[test]
     fn test_tx_buffer_allocations_overflow() {
-        let memory = [0u8; 2048];
-        let packet_memory = memory.as_ptr() as *const ();
-        let btable_start = packet_memory as *const VolatileCell<TxEntry>;
-        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2) as *const ();
-        let mut allocator = Allocator::<()>::new(memory.len());
+        let mut memory = AlignedMemory::new();
+        let packet_memory = memory.as_mut_ptr();
+        let btable_start = packet_memory.cast::<TxEntry>();
+        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2).cast::<()>() as *const ();
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
 
-        // Buffer descriptor table takes 64 bytes, allocations another 1512 bytes.
-        // 2048 - 64 - 1024 - 512 = 448, third allocation shouldn't fit.
-        TxBuffer::new(&mut allocator, 0, 1023, packet_memory)
-            .expect("allocation unexpectedly failed");
-        TxBuffer::new(&mut allocator, 1, 512, packet_memory)
-            .expect("allocation unexpectedly failed");
+        unsafe {
+            TxBuffer::new(&mut allocator, 0, 1023, packet_memory)
+                .expect("allocation unexpectedly failed");
+            TxBuffer::new(&mut allocator, 1, 512, packet_memory)
+                .expect("allocation unexpectedly failed");
+        }
 
-        let alloc_result = TxBuffer::new(&mut allocator, 3, 449, packet_memory);
+        let alloc_result = unsafe { TxBuffer::new(&mut allocator, 3, 449, packet_memory) };
         assert_eq!(
             alloc_result,
             Err(UsbError::EndpointMemoryOverflow),
             "allocation didn't overflow"
         );
 
-        let buffer = TxBuffer::new(&mut allocator, 3, 448, packet_memory).unwrap();
+        let buffer = unsafe { TxBuffer::new(&mut allocator, 3, 448, packet_memory).unwrap() };
         assert_eq!(buffer.as_ptr(), alloc_start.wrapping_byte_add(1024 + 512));
         assert_eq!(buffer.len_in_bytes(), 448);
-        assert_eq!(buffer.tx_entry as *const _, btable_start.wrapping_add(6));
+        assert_eq!(buffer.tx_entry, btable_start.wrapping_add(6));
     }
 
     #[test]
     fn test_rx_buffer_allocations() {
-        let memory = [0u8; 2048];
-        let packet_memory = memory.as_ptr() as *const ();
-        let btable_start = packet_memory as *const VolatileCell<TxEntry>;
-        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2) as *const ();
-        let mut allocator = Allocator::<()>::new(memory.len());
+        let mut memory = AlignedMemory::new();
+        let packet_memory = memory.as_mut_ptr();
+        let btable_start = packet_memory.cast::<RxEntry>();
+        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2).cast::<()>() as *const ();
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
 
-        // 5 bytes are rounded up to 6
-        let buffer1 = RxBuffer::new(&mut allocator, 0, 5, packet_memory).unwrap();
+        let buffer1 = unsafe { RxBuffer::new(&mut allocator, 0, 5, packet_memory).unwrap() };
         assert_eq!(buffer1.as_ptr(), alloc_start);
         assert_eq!(buffer1.len_in_bytes(), 8);
-        assert_eq!(
-            buffer1.rx_entry as *const _,
-            btable_start.wrapping_add(1) as *const _
-        );
+        assert_eq!(buffer1.rx_entry, btable_start.wrapping_add(1));
 
-        // 470 bytes rounds up to 32-byte boundary, return 480 bytes.
-        let buffer2 = RxBuffer::new(&mut allocator, 2, 470, packet_memory).unwrap();
+        let buffer2 = unsafe { RxBuffer::new(&mut allocator, 2, 470, packet_memory).unwrap() };
         assert_eq!(buffer2.as_ptr(), alloc_start.wrapping_byte_add(8));
         assert_eq!(buffer2.len_in_bytes(), 480);
-        assert_eq!(
-            buffer2.rx_entry as *const _,
-            btable_start.wrapping_add(5) as *const _
-        );
+        assert_eq!(buffer2.rx_entry, btable_start.wrapping_add(5));
 
-        // Largest buffer we can allocate in 2-byte blocks is 62 bytes.
-        let buffer3 = RxBuffer::new(&mut allocator, 1, 62, packet_memory).unwrap();
+        let buffer3 = unsafe { RxBuffer::new(&mut allocator, 1, 62, packet_memory).unwrap() };
         assert_eq!(buffer3.as_ptr(), alloc_start.wrapping_byte_add(8 + 480));
         assert_eq!(buffer3.len_in_bytes(), 64);
-        assert_eq!(
-            buffer3.rx_entry as *const _,
-            btable_start.wrapping_add(3) as *const _
-        );
+        assert_eq!(buffer3.rx_entry, btable_start.wrapping_add(3));
 
-        // Allocation one byte over 62-byte boundary, rounds up to 32 bytes.
-        let buffer4 = RxBuffer::new(&mut allocator, 1, 63, packet_memory).unwrap();
+        let buffer4 = unsafe { RxBuffer::new(&mut allocator, 1, 63, packet_memory).unwrap() };
         assert_eq!(
             buffer4.as_ptr(),
             alloc_start.wrapping_byte_add(8 + 480 + 64)
         );
         assert_eq!(buffer4.len_in_bytes(), 64);
-        assert_eq!(
-            buffer4.rx_entry as *const _,
-            btable_start.wrapping_add(3) as *const _
-        );
+        assert_eq!(buffer4.rx_entry, btable_start.wrapping_add(3));
 
-        // 576 is a multiple of 32, no rounding.
-        let buffer5 = RxBuffer::new(&mut allocator, 3, 576, packet_memory).unwrap();
+        let buffer5 = unsafe { RxBuffer::new(&mut allocator, 3, 576, packet_memory).unwrap() };
         assert_eq!(
             buffer5.as_ptr(),
             alloc_start.wrapping_byte_add(8 + 480 + 64 + 64)
         );
         assert_eq!(buffer5.len_in_bytes(), 576);
-        assert_eq!(
-            buffer5.rx_entry as *const _,
-            btable_start.wrapping_add(7) as *const _
-        );
+        assert_eq!(buffer5.rx_entry, btable_start.wrapping_add(7));
     }
 
     #[test]
     fn test_rx_buffer_allocations_overflow() {
-        let memory = [0u8; 2048];
-        let packet_memory = memory.as_ptr() as *const ();
-        let btable_start = packet_memory as *const VolatileCell<TxEntry>;
-        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2) as *const ();
-        let mut allocator = Allocator::<()>::new(memory.len());
+        let mut memory = AlignedMemory::new();
+        let packet_memory = memory.as_mut_ptr();
+        let btable_start = packet_memory.cast::<RxEntry>();
+        let alloc_start = btable_start.wrapping_add(MAX_ENDPOINTS * 2).cast::<()>() as *const ();
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
 
-        // Buffer descriptor table takes 64 bytes, allocations another 1512 bytes.
-        // 2048 - 64 - 1024 - 512 = 448, third allocation shouldn't fit.
-        RxBuffer::new(&mut allocator, 0, 1000, packet_memory)
-            .expect("allocation unexpectedly failed");
-        RxBuffer::new(&mut allocator, 1, 501, packet_memory)
-            .expect("allocation unexpectedly failed");
+        unsafe {
+            RxBuffer::new(&mut allocator, 0, 1000, packet_memory)
+                .expect("allocation unexpectedly failed");
+            RxBuffer::new(&mut allocator, 1, 501, packet_memory)
+                .expect("allocation unexpectedly failed");
+        }
 
-        let alloc_result = RxBuffer::new(&mut allocator, 3, 449, packet_memory);
+        let alloc_result = unsafe { RxBuffer::new(&mut allocator, 3, 449, packet_memory) };
         assert_eq!(
             alloc_result,
             Err(UsbError::EndpointMemoryOverflow),
             "allocation didn't overflow"
         );
 
-        let buffer = RxBuffer::new(&mut allocator, 3, 448, packet_memory).unwrap();
+        let buffer = unsafe { RxBuffer::new(&mut allocator, 3, 448, packet_memory).unwrap() };
         assert_eq!(buffer.as_ptr(), alloc_start.wrapping_byte_add(1024 + 512));
         assert_eq!(buffer.len_in_bytes(), 448);
-        assert_eq!(
-            buffer.rx_entry as *const _,
-            btable_start.wrapping_add(7) as *const _
-        );
+        assert_eq!(buffer.rx_entry, btable_start.wrapping_add(7));
     }
 
     #[test]
     fn test_tx_buffer_writes() {
-        const MEMORY_SIZE: usize = 2048;
-        let mut memory = [0u8; MEMORY_SIZE];
-        let device_memory = memory.as_ptr() as *const ();
-        let btable_start = memory.as_ptr() as *const VolatileCell<TxEntry>;
-        #[allow(unsafe_code)]
-        let tx_entry = unsafe { &*btable_start };
-        let alloc = &mut memory[BTABLE_ENTRY_SIZE * MAX_ENDPOINTS..];
-        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
-        let buffer = TxBuffer::new(&mut allocator, 0, 1023, device_memory).unwrap();
+        let mut memory = AlignedMemory::new();
+        let device_memory = memory.as_mut_ptr();
+        let tx_entry = device_memory.cast::<TxEntry>();
+        let alloc_ptr = device_memory.cast::<u8>().wrapping_add(BTABLE_SIZE);
+        let alloc_len = MEMORY_SIZE - BTABLE_SIZE;
 
-        let mut pattern = [0u8; 2048];
-        for i in 0..pattern.len() {
-            // Fill with non-zero bytes
-            pattern[i] = ((i % 255) + 1) as u8;
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
+        let buffer = unsafe { TxBuffer::new(&mut allocator, 0, 1023, device_memory).unwrap() };
+
+        let mut pattern = [0u8; MEMORY_SIZE];
+        for (i, byte) in pattern.iter_mut().enumerate() {
+            *byte = ((i % 255) + 1) as u8;
         }
 
-        for length in 1..=1023 {
-            // reset packet memory
-            alloc.fill(0);
-            let data = &pattern[0..length];
-            let bytes_written = buffer.write(&data);
+        for length in 0..=1023 {
+            unsafe {
+                core::ptr::write_bytes(alloc_ptr, 0, alloc_len);
+            }
+            let data = &pattern[..length];
+            let bytes_written = buffer.write(data);
 
             assert_eq!(bytes_written, Ok(length));
-            assert_eq!(tx_entry.get().tx_count(), length as _);
-            assert_eq!(&alloc[0..length], data);
+            assert_eq!(
+                unsafe { tx_entry.read_volatile() }.tx_count(),
+                length as u16
+            );
+
+            let written = unsafe { core::slice::from_raw_parts(alloc_ptr, length) };
+            assert_eq!(written, data);
         }
 
-        let result = buffer.write(&pattern[0..1025]);
-        assert_eq!(result, Err(UsbError::BufferOverflow));
+        assert_eq!(
+            buffer.write(&pattern[..1025]),
+            Err(UsbError::BufferOverflow)
+        );
     }
 
     #[test]
     fn test_rx_buffer_reads() {
-        const MEMORY_SIZE: usize = 2048;
-        let mut memory = [0u8; MEMORY_SIZE];
-        let device_memory = memory.as_ptr() as *const ();
-        let btable_start = memory.as_ptr() as *const VolatileCell<RxEntry>;
-        #[allow(unsafe_code)]
-        let rx_entry = unsafe { &*btable_start.wrapping_add(1) };
-        let alloc = &mut memory[BTABLE_ENTRY_SIZE * MAX_ENDPOINTS..];
-        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
-        let buffer = RxBuffer::new(&mut allocator, 0, 1023, device_memory).unwrap();
-        let mut rx_entry_value = rx_entry.get();
+        let mut memory = AlignedMemory::new();
+        let device_memory = memory.as_mut_ptr();
+        let rx_entry = device_memory.cast::<RxEntry>().wrapping_add(1);
+        let alloc_ptr = device_memory.cast::<u8>().wrapping_add(BTABLE_SIZE);
+        let alloc_len = MEMORY_SIZE - BTABLE_SIZE;
 
-        for i in 0..alloc.len() {
-            // Fill with non-zero bytes
-            alloc[i] = ((i % 255) + 1) as u8;
+        let mut allocator = Allocator::<()>::new(MEMORY_SIZE);
+        let buffer = unsafe { RxBuffer::new(&mut allocator, 0, 1023, device_memory).unwrap() };
+        let mut rx_entry_value = unsafe { rx_entry.read_volatile() };
+
+        for i in 0..alloc_len {
+            unsafe {
+                alloc_ptr.add(i).write_volatile(((i % 255) + 1) as u8);
+            }
         }
 
-        for length in 1..=1023 {
-            rx_entry_value.set_rx_count(length as _);
-            rx_entry.set(rx_entry_value);
+        for length in 0..=1023 {
+            rx_entry_value.set_rx_count(length as u32);
+            unsafe {
+                rx_entry.write_volatile(rx_entry_value);
+            }
 
             let mut data = [0u8; 1024];
             let bytes_read = buffer.read(&mut data);
 
             assert_eq!(bytes_read, Ok(length));
-            assert_eq!(&data[0..length], &alloc[0..length]);
+            let expected = unsafe { core::slice::from_raw_parts(alloc_ptr, length) };
+            assert_eq!(&data[..length], expected);
         }
 
-        // Test overflow
         rx_entry_value.set_rx_count(117);
-        rx_entry.set(rx_entry_value);
+        unsafe {
+            rx_entry.write_volatile(rx_entry_value);
+        }
         let mut data = [0u8; 116];
-        let bytes_read = buffer.read(&mut data);
-        assert_eq!(bytes_read, Err(UsbError::BufferOverflow));
+        assert_eq!(buffer.read(&mut data), Err(UsbError::BufferOverflow));
     }
 }
