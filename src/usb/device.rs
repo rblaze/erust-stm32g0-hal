@@ -194,8 +194,14 @@ struct BusData<USB> {
 impl<USB> BusData<USB> {
     fn find_free_endpoint(&self) -> Result<usize> {
         // Do not allocate endpoint 0, it's reserved for control transfers.
-        for index in 1..MAX_ENDPOINTS {
-            if self.endpoints[index].ep_type.is_none() {
+        for (index, ep) in self
+            .endpoints
+            .iter()
+            .enumerate()
+            .take(MAX_ENDPOINTS)
+            .skip(1)
+        {
+            if ep.ep_type.is_none() {
                 return Ok(index);
             }
         }
