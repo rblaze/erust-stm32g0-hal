@@ -5,7 +5,7 @@ use crate::pac::{
 };
 
 #[cfg(feature = "stm32g0b1")]
-use crate::pac::{CRS, GPIOE, I2C3, TIM4, USART5, USART6, USB};
+use crate::pac::{CRS, DMA2, GPIOE, I2C3, TIM4, USART5, USART6, USB};
 
 use super::{Rcc, ResetEnable};
 
@@ -37,6 +37,10 @@ macro_rules! reset_enable {
         impl ResetEnable for $dev {
             fn enable(rcc: &mut Rcc) {
                 $bus::enr(rcc).modify(|_, w| w.$enable().set_bit());
+                // RM0444 §5.2.17: enforce the 2-clock-cycle synchronization delay before
+                // subsequent accesses to the peripheral's registers.
+                let _ = $bus::enr(rcc).read();
+                cortex_m::asm::dsb();
             }
 
             fn disable(rcc: &mut Rcc) {
@@ -51,8 +55,10 @@ macro_rules! reset_enable {
     };
 }
 
-// AHB devices
+// AHB devices (note: DMA1RST and DMA2RST also reset the shared DMAMUX block, RM0444 §5.4.10)
 reset_enable!(DMA1, AHB, dma1en, dma1rst); // 0
+#[cfg(feature = "stm32g0b1")]
+reset_enable!(DMA2, AHB, dma2en, dma2rst); // 1
 
 // APB1 devices
 reset_enable!(TIM2, APB1, tim2en, tim2rst); // 0
