@@ -8,6 +8,7 @@ compile_error!("Select an MCU feature: `stm32g071` or `stm32g0b1`.");
 compile_error!("Features `stm32g071` and `stm32g0b1` are mutually exclusive.");
 
 pub mod adc;
+pub mod dma;
 pub mod exti;
 pub mod gpio;
 pub mod i2c;
