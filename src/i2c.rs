@@ -1,9 +1,9 @@
 use embedded_hal::i2c;
 use thiserror::Error;
 
-use crate::gpio::AltFunction;
 use crate::gpio::gpioa::*;
 use crate::gpio::gpiob::*;
+use crate::gpio::{AltFunction, Speed};
 use crate::pac::i2c1::{RegisterBlock, isr};
 use crate::pac::{I2C1, I2C2};
 use crate::rcc::Rcc;
@@ -551,7 +551,7 @@ macro_rules! i2c_pins {
         $(
             impl<MODE> sealed::SdaPin<$I2C> for $PSDA<MODE> {
                 fn setup(&mut self, internal_pull_up: bool) {
-                    self.setup_open_drain_af(AltFunction::$FSDA, internal_pull_up);
+                    self.setup_open_drain_af(AltFunction::$FSDA, Speed::LowSpeed, internal_pull_up);
                 }
             }
 
@@ -561,7 +561,7 @@ macro_rules! i2c_pins {
         $(
             impl<MODE> sealed::SclPin<$I2C> for $PSCL<MODE> {
                 fn setup(&mut self, internal_pull_up: bool) {
-                    self.setup_open_drain_af(AltFunction::$FSCL, internal_pull_up);
+                    self.setup_open_drain_af(AltFunction::$FSCL, Speed::LowSpeed, internal_pull_up);
                 }
             }
 

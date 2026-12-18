@@ -1,5 +1,7 @@
 use core::marker::PhantomData;
 
+pub use crate::pac::gpioa::ospeedr::OUTPUT_SPEED as Speed;
+pub use crate::pac::gpioa::pupdr::PULL as Pull;
 pub use embedded_hal::digital::PinState;
 use paste::paste;
 
@@ -153,6 +155,13 @@ mod marker {
 
     impl<MODE> Interruptable for super::Input<MODE> {}
     impl<MODE> Interruptable for super::Output<MODE> {}
+
+    /// Marker trait for output-capable pin modes (`Output` and `Alternate`) that configure
+    /// `GPIOx_OSPEEDR` drive speed and runtime `GPIOx_PUPDR` pull resistors.
+    pub trait OutputMode {}
+
+    impl<MODE> OutputMode for super::Output<MODE> {}
+    impl<const N: u8, OTYPE> OutputMode for super::Alternate<N, OTYPE> {}
 }
 
 macro_rules! gpio {
@@ -165,9 +174,10 @@ macro_rules! gpio {
 
             use super::{
                 AltFunction, Alternate, Analog, EXTI, Floating, GpioExt, Input, OpenDrain, Output,
-                PinState, PullDown, PullUp, PushPull, Rcc, ResetEnable, SignalEdge, $GPIO,
+                PinState, Pull, PullDown, PullUp, PushPull, Rcc, ResetEnable, SignalEdge, Speed,
+                $GPIO,
             };
-            use super::marker::{AF, Interruptable};
+            use super::marker::{AF, Interruptable, OutputMode};
 
             impl GpioExt for $GPIO {
                 type Parts = Parts;
@@ -346,28 +356,41 @@ macro_rules! gpio {
                         });
                     }
 
-                    /// Configures push-pull floating alternate-function mode without passing through GPIO output.
+                    /// Configures push-pull alternate-function mode with the given `speed` and
+                    /// `pull` without passing through GPIO output mode.
                     #[allow(dead_code)]
-                    pub(crate) fn setup_push_pull_af(&mut self, af: AltFunction) {
+                    pub(crate) fn setup_push_pull_af(
+                        &mut self,
+                        af: AltFunction,
+                        speed: Speed,
+                        pull: Pull,
+                    ) {
                         critical_section::with(|_| {
                             let rb = unsafe { &(*$GPIO::ptr()) };
                             rb.$afreg()
                                 .modify(|_, w| w.[<afsel $i>]().variant(af.into()));
                             rb.otyper().modify(|_, w| w.[<ot $i>]().push_pull());
-                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().floating());
+                            rb.ospeedr().modify(|_, w| w.[<ospeed $i>]().variant(speed));
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().variant(pull));
                             rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
                         });
                     }
 
-                    /// Configures open-drain alternate-function mode (with optional internal pull-up)
-                    /// without driving the pad low through GPIO output mode.
+                    /// Configures open-drain alternate-function mode with the given `speed` and
+                    /// optional internal pull-up without driving the pad low through GPIO output mode.
                     #[allow(dead_code)]
-                    pub(crate) fn setup_open_drain_af(&mut self, af: AltFunction, pull_up: bool) {
+                    pub(crate) fn setup_open_drain_af(
+                        &mut self,
+                        af: AltFunction,
+                        speed: Speed,
+                        pull_up: bool,
+                    ) {
                         critical_section::with(|_| {
                             let rb = unsafe { &(*$GPIO::ptr()) };
                             rb.$afreg()
                                 .modify(|_, w| w.[<afsel $i>]().variant(af.into()));
                             rb.otyper().modify(|_, w| w.[<ot $i>]().open_drain());
+                            rb.ospeedr().modify(|_, w| w.[<ospeed $i>]().variant(speed));
                             rb.pupdr().modify(|_, w| {
                                 if pull_up {
                                     w.[<pupd $i>]().pull_up()
@@ -377,6 +400,42 @@ macro_rules! gpio {
                             });
                             rb.moder().modify(|_, w| w.[<mode $i>]().alternate());
                         });
+                    }
+                }
+
+                #[allow(unsafe_code)]
+                impl<MODE> $PXi<MODE>
+                where
+                    MODE: OutputMode,
+                {
+                    /// Sets the pad output drive speed in `GPIOx_OSPEEDR`.
+                    pub fn set_speed(&mut self, speed: Speed) {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.ospeedr().modify(|_, w| w.[<ospeed $i>]().variant(speed));
+                        });
+                    }
+
+                    /// Builder-style equivalent of [`Self::set_speed`].
+                    #[must_use]
+                    pub fn speed(mut self, speed: Speed) -> Self {
+                        self.set_speed(speed);
+                        self
+                    }
+
+                    /// Sets the pad internal pull resistor in `GPIOx_PUPDR`.
+                    pub fn set_pull(&mut self, pull: Pull) {
+                        critical_section::with(|_| {
+                            let rb = unsafe { &(*$GPIO::ptr()) };
+                            rb.pupdr().modify(|_, w| w.[<pupd $i>]().variant(pull));
+                        });
+                    }
+
+                    /// Builder-style equivalent of [`Self::set_pull`].
+                    #[must_use]
+                    pub fn pull(mut self, pull: Pull) -> Self {
+                        self.set_pull(pull);
+                        self
                     }
                 }
 
