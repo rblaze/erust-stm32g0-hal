@@ -6,7 +6,7 @@ use super::buffers::{Allocator, RxBuffer, TxBuffer};
 use super::endpoint::Endpoint;
 
 use critical_section::Mutex;
-use fugit::KilohertzU32;
+use fugit::HertzU32;
 use usb_device::bus::{PollResult, UsbBus};
 use usb_device::endpoint::{EndpointAddress, EndpointOut, EndpointType};
 use usb_device::{Result, UsbDirection, UsbError};
@@ -230,11 +230,11 @@ struct BusData<USB> {
     usb: USB,
     endpoints: [Endpoint<USB>; MAX_ENDPOINTS],
     allocator: Allocator<USB>,
-    sysclk: KilohertzU32,
+    sysclk: HertzU32,
 }
 
 impl<USB> BusData<USB> {
-    fn new(usb: USB, memory_size: usize, sysclk: KilohertzU32) -> Self {
+    fn new(usb: USB, memory_size: usize, sysclk: HertzU32) -> Self {
         Self {
             usb,
             endpoints: Default::default(),
@@ -698,7 +698,7 @@ mod test {
     fn test_endpoint_slot_pairing_and_validation() {
         let mut mem = AlignedMemory([0u8; 2048]);
         let pma = mem.0.as_mut_ptr().cast::<()>();
-        let mut bus = BusData::new((), 2048, KilohertzU32::MHz(16));
+        let mut bus = BusData::new((), 2048, HertzU32::MHz(16));
 
         // EP0 must only accept Control endpoints.
         assert_eq!(

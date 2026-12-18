@@ -5,7 +5,7 @@ use crate::gpio::gpioc::{PC4, PC5};
 use crate::pac::ADC;
 use crate::rcc::{Rcc, ResetEnable};
 
-use fugit::KilohertzU32;
+use fugit::HertzU32;
 
 /// Programmable `ADC` sampling duration in `f_ADC` clock cycles.
 pub use crate::pac::adc::smpr::SMP1 as SampleTime;
@@ -41,7 +41,7 @@ pub trait AdcExt {
 #[derive(Debug)]
 pub struct Adc {
     adc: ADC,
-    sysclk: KilohertzU32,
+    sysclk: HertzU32,
     vref_cache: Option<u16>,
 }
 
