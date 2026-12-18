@@ -12,9 +12,11 @@ pub mod dma;
 pub mod exti;
 pub mod gpio;
 pub mod i2c;
+pub mod i2s;
 pub mod iwdg;
 pub mod pwr;
 pub mod rcc;
+pub mod spi;
 pub mod timer;
 #[cfg(feature = "stm32g0b1")]
 pub mod usb;

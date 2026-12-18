@@ -19,9 +19,9 @@
 //!   [`CircularTransfer::return_half`] so either the CPU or a second DMA channel (such as
 //!   `SPI` Flash RX feeding `I2S` TX) can refill it asynchronously.
 
-mod buffer;
-mod channel;
-mod transfer;
+pub(crate) mod buffer;
+pub(crate) mod channel;
+pub(crate) mod transfer;
 
 use thiserror::Error;
 
@@ -34,8 +34,9 @@ pub use channel::{Channel, Dma1Channels, DmaChannel, DmaExt, DmaMux1, DmaMuxExt,
 #[cfg(feature = "stm32g0b1")]
 pub use channel::{Dma2Channels, DmaMux2};
 pub use transfer::{
-    CircularParts, CircularRx, CircularTransfer, CircularTx, Rx, RxTarget, RxTransfer, Transfer,
-    TransferError, TransferParts, TransferResult, TransferTarget, Tx, TxTarget, TxTransfer,
+    CircularParts, CircularRx, CircularTransfer, CircularTx, OneshotTail, OneshotTailResult, Rx,
+    RxTarget, RxTransfer, Transfer, TransferError, TransferParts, TransferResult, TransferTarget,
+    Tx, TxTarget, TxTransfer,
 };
 
 /// `DMA` channel interrupt event flags (`DMA_ISR` / `DMA_IFCR`).

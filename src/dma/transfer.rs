@@ -26,6 +26,11 @@ pub(crate) mod sealed {
         fn enable_tx_dma(&mut self);
         fn disable_tx_dma(&mut self);
 
+        /// Flushes any already-granted single `AHB -> APB` `DMA` write across the peripheral's
+        /// bus bridge after [`Self::disable_tx_dma`] before reading `DMA_CNDTRx` or clearing
+        /// `DMA_CCRx.EN` (RM0444 §2.1, §10.4.3, §10.4.5).
+        fn quiesce_tx_dma(&self) {}
+
         /// Waits until any data already queued in the peripheral FIFO or shift register
         /// finishes transmitting on the wire (for example, `SPI_SR.BSY == 0`).
         fn wait_tx_idle(&self) {}
@@ -169,6 +174,33 @@ impl<CH, TARGET, BUF> core::error::Error for TransferError<CH, TARGET, BUF> {
 
 /// Resources returned when a [`CircularTransfer`] stops cleanly.
 pub type CircularParts<CH, TARGET, W, const N: usize> = (CH, TARGET, &'static mut [[W; N]; 2]);
+
+/// Outcome of transitioning a circular `TX` transfer into a bounded one-shot tail transfer via
+/// [`CircularTransfer::into_oneshot_tx`].
+#[must_use = "dropping an active OneshotTail::Started aborts the remaining tail DMA transfer"]
+pub enum OneshotTail<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize> {
+    /// One-shot `DMA` is actively transmitting the remaining items of the tail half-buffer.
+    Started(TxTransfer<CH, TARGET, &'static mut [[W; N]; 2], W>),
+    /// All `tail_len` items were already prefetched by circular `DMA` before the handoff (or
+    /// `tail_len == 0`); `DMA` is halted while peripheral-level enable state (such as `I2S`
+    /// `I2SE = 1`) remains intact for caller teardown.
+    AlreadyCompleted(CircularParts<CH, TARGET, W, N>),
+}
+
+impl<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize> core::fmt::Debug
+    for OneshotTail<CH, TARGET, W, N>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Started(xfer) => f.debug_tuple("Started").field(xfer).finish(),
+            Self::AlreadyCompleted(_) => f.debug_struct("AlreadyCompleted").finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Result returned by [`CircularTransfer::into_oneshot_tx`].
+pub type OneshotTailResult<CH, TARGET, W, const N: usize> =
+    Result<OneshotTail<CH, TARGET, W, N>, (CircularParts<CH, TARGET, W, N>, Error)>;
 
 /// Alias for a `Memory -> Peripheral` one-shot [`Transfer`].
 pub type TxTransfer<CH, TARGET, BUF, W> = Transfer<CH, TARGET, BUF, W, Tx>;
@@ -480,6 +512,11 @@ impl<CH: DmaChannel, TARGET: TransferTarget<DIR, W>, BUF, W: Word, DIR>
         let remaining = inner.ch.remaining();
         (inner.ch, inner.target, inner.buf, remaining)
     }
+
+    #[cfg(test)]
+    pub(crate) fn complete_sim_tx_for_test(&mut self) {
+        self.inner_mut().ch.sim_set_state(0, false, true);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,6 +568,10 @@ impl CircularState {
 
     pub(crate) const fn is_faulted(&self) -> bool {
         self.faulted
+    }
+
+    pub(crate) const fn was_lapped_while_leased(&self) -> bool {
+        self.lapped_while_leased
     }
 
     /// Evaluates `DMA_ISR` flags and `DMA_CCRx.EN` on [`CircularTransfer::take_half`].
@@ -741,6 +782,175 @@ impl<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize>
             }),
             _marker: PhantomData,
         }
+    }
+
+    /// Transitions this active circular `TX` transfer into a bounded one-shot `TX` transfer
+    /// over the first `tail_len` (`0..=N`) items of the opposite half-buffer (`tail_half`).
+    ///
+    /// Executes the peripheral-to-`DMA` handoff inside [`critical_section::with`], accounting
+    /// for any items of `tail_half` already prefetched by circular `DMA` since `finished_half`
+    /// completed so playback continues without sample duplication or skipping:
+    /// - If `already < tail_len`, reconfigures the channel in one-shot mode for the remaining
+    ///   `tail_len - already` items without touching `DMAMUX` or `DMA_CPARx` and returns
+    ///   [`OneshotTail::Started`].
+    /// - If `already >= tail_len` (including `tail_len == 0`), halts `DMA` and returns
+    ///   [`OneshotTail::AlreadyCompleted`].
+    ///
+    /// In both `Ok` cases, peripheral-level enable state (such as `I2S` `I2SE = 1`) is left
+    /// intact by [`TxTarget::disable_tx_dma`], so the caller must disable the peripheral once
+    /// the tail completes (or immediately on [`OneshotTail::AlreadyCompleted`]).
+    ///
+    /// # Timing Budget
+    ///
+    /// The critical-section handoff must complete within one item period of the peripheral
+    /// (`1 / (2 * f_S * halfwords_per_slot)` for stereo `I2S`, e.g. `10.4 µs` at `48 kHz`
+    /// 16-bit down to `2.6 µs` at `96 kHz` 32-bit) to prevent shift-register underrun.
+    /// Quiescing the APB bridge scales with `PCLK`, so high sample rates (`96 kHz` 32-bit)
+    /// should keep `ApbPrescaler::Div1`.
+    ///
+    /// # Errors
+    ///
+    /// Halts `DMA` and returns `Err(((ch, target, buf), err))` with:
+    /// - [`Error::OutOfBounds`] if `tail_len > N`,
+    /// - [`Error::Transfer`] if a bus transfer error occurred (`TEIF` or `EN == 0`),
+    /// - [`Error::Overrun`] if circular `DMA` already finished `tail_half` and wrapped back
+    ///   into `finished_half`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `finished_half` does not match the active lease of this [`CircularTransfer`].
+    #[allow(unsafe_code)]
+    pub fn into_oneshot_tx(
+        mut self,
+        finished_half: HalfBuf<W, N>,
+        tail_len: usize,
+        config: Config,
+    ) -> OneshotTailResult<CH, TARGET, W, N> {
+        let expected_half = finished_half.half();
+        {
+            let inner = self.inner();
+            assert!(
+                inner.state.leased() == Some(expected_half)
+                    && finished_half.ptr() == half_ptr(inner.buf, expected_half),
+                "HalfBuf passed to into_oneshot_tx does not belong to this CircularTransfer"
+            );
+        }
+        drop(finished_half);
+
+        let mut inner = self.inner.take().expect("transfer already consumed");
+        if tail_len > N {
+            inner.target.disable_tx_dma();
+            inner.ch.disable_and_clear();
+            // SAFETY: `DMA` is disabled and the sole `HalfBuf` lease was dropped above.
+            let buf = unsafe { &mut *inner.buf.as_ptr() };
+            return Err(((inner.ch, inner.target, buf), Error::OutOfBounds));
+        }
+
+        let (tail_half, half_offset) = match expected_half {
+            Half::First => (Half::Second, N),
+            Half::Second => (Half::First, 0),
+        };
+
+        critical_section::with(|_| {
+            // 1. Stop peripheral DMA request generation and flush any already-granted AHB->APB
+            //    beat across the APB bridge (RM0444 §2.1, §10.4.3, §10.4.5) so DMA_CNDTRx
+            //    post-decrements before we inspect it or clear CCR.EN.
+            inner.target.disable_tx_dma();
+            inner.target.quiesce_tx_dma();
+
+            // 2. Stabilize CNDTR while EN == 1 so the post-decrement retires visibly before
+            //    sampling flags and computing `already`.
+            let mut ndtr = usize::from(inner.ch.remaining());
+            loop {
+                let next = usize::from(inner.ch.remaining());
+                if next == ndtr {
+                    break;
+                }
+                ndtr = next;
+            }
+            let flags = inner.ch.flags();
+            let enabled = inner.ch.is_enabled();
+
+            // 3. Check sticky or newly latched bus error before overrun/position checks.
+            if inner.state.is_faulted() || flags.teif || !enabled {
+                inner.ch.disable_and_clear();
+                // SAFETY: `DMA` is disabled and no `HalfBuf` lease remains.
+                let buf = unsafe { &mut *inner.buf.as_ptr() };
+                return Err(((inner.ch, inner.target, buf), Error::Transfer));
+            }
+
+            // 4. Detect circular wrap-around past `tail_half` back into `finished_half`.
+            let ndtr_in_tail = match tail_half {
+                Half::First => ndtr > N && ndtr <= 2 * N,
+                Half::Second => ndtr >= 1 && ndtr <= N,
+            };
+            if inner.state.was_lapped_while_leased() || flags.htif || flags.tcif || !ndtr_in_tail {
+                inner.ch.disable_and_clear();
+                // SAFETY: `DMA` is disabled and no `HalfBuf` lease remains.
+                let buf = unsafe { &mut *inner.buf.as_ptr() };
+                return Err(((inner.ch, inner.target, buf), Error::Overrun));
+            }
+
+            // 5. Compute how many elements (`0..N`) of `tail_half` were already prefetched.
+            let already = match tail_half {
+                Half::First => 2 * N - ndtr,
+                Half::Second => N - ndtr,
+            };
+
+            if already >= tail_len {
+                inner.ch.disable_and_clear();
+                // SAFETY: `DMA` is disabled and no `HalfBuf` lease remains.
+                let buf = unsafe { &mut *inner.buf.as_ptr() };
+                return Ok(OneshotTail::AlreadyCompleted((inner.ch, inner.target, buf)));
+            }
+
+            let rem_count = (tail_len - already) as u16;
+            // SAFETY: Peripheral DMA requests are stopped (`TXDMAEN = 0`) and `CNDTR` settled,
+            // so hardware is quiescent while reconstructing `buf` and deriving `next_addr` from
+            // `buf.read_buffer()`, preserving pointer provenance into `TransferInner`.
+            let buf: &'static mut [[W; N]; 2] = unsafe { &mut *inner.buf.as_ptr() };
+            let (base_ptr, _total_len) = unsafe { buf.read_buffer() };
+            let next_addr = dma_addr(unsafe { base_ptr.add(half_offset + already) });
+            unsafe { inner.ch.reconfigure_oneshot(next_addr, rem_count, config) };
+            inner.target.enable_tx_dma();
+
+            Ok(OneshotTail::Started(Transfer {
+                inner: Some(TransferInner {
+                    ch: inner.ch,
+                    target: inner.target,
+                    buf,
+                }),
+                _marker: PhantomData,
+            }))
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(unsafe_code)]
+    pub(crate) fn simulate_i2s_half_played(
+        &mut self,
+        half: Half,
+        played: &mut [W],
+        played_len: &mut usize,
+    ) {
+        let inner = self.inner_mut();
+        // SAFETY: `half` is the half-buffer that hardware just finished reading before raising
+        // `HTIF`/`TCIF`; no active `HalfBuf` lease exists over `half`.
+        let src: &[W; N] = unsafe { half_ptr(inner.buf, half).as_ref() };
+        played[*played_len..*played_len + N].copy_from_slice(src);
+        *played_len += N;
+        match half {
+            Half::First => inner.ch.sim_set_state(N as u16, true, false),
+            Half::Second => inner.ch.sim_set_state((2 * N) as u16, false, true),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sim_remaining(&mut self, remaining: u16) {
+        let flags = self.inner().ch.flags();
+        self.inner_mut()
+            .ch
+            .sim_set_state(remaining, flags.htif, flags.tcif);
     }
 }
 
@@ -1038,8 +1248,10 @@ mod test {
     struct MockChannel {
         enabled: bool,
         last_transfer: Option<RawTransfer>,
+        reconfigure_count: usize,
         disable_count: usize,
         remaining: u16,
+        in_flight_jitter: Cell<u16>,
         htif: bool,
         tcif: bool,
         teif: bool,
@@ -1057,6 +1269,27 @@ mod test {
             self.teif = false;
         }
 
+        #[allow(unsafe_code)]
+        unsafe fn reconfigure_oneshot(&mut self, memory_addr: u32, count: u16, config: Config) {
+            assert!(count >= 1, "one-shot count must be non-zero");
+            let prev = self
+                .last_transfer
+                .expect("reconfigure_oneshot requires prior configure_and_enable");
+            self.last_transfer = Some(RawTransfer {
+                memory_addr,
+                count,
+                circular: false,
+                config,
+                ..prev
+            });
+            self.remaining = count;
+            self.enabled = true;
+            self.htif = false;
+            self.tcif = false;
+            self.teif = false;
+            self.reconfigure_count += 1;
+        }
+
         fn disable_and_clear(&mut self) {
             self.enabled = false;
             self.htif = false;
@@ -1070,7 +1303,7 @@ mod test {
         }
 
         fn remaining(&self) -> u16 {
-            self.remaining
+            self.remaining + self.in_flight_jitter.replace(0)
         }
 
         fn flags(&self) -> ChannelFlags {
@@ -1633,5 +1866,287 @@ mod test {
         assert_send::<TxTransfer<Channel<DMA1, 1>, DummyTx, &'static [i16; 16], i16>>();
         assert_send::<RxTransfer<Channel<DMA1, 2>, DummyRx, BytesBuf<HalfBuf<i16, 64>, i16>, u8>>();
         assert_send::<CircularTx<Channel<DMA1, 1>, DummyTx, i16, 64>>();
+        assert_send::<OneshotTail<Channel<DMA1, 1>, DummyTx, i16, 64>>();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_into_oneshot_tx_mid_frame_and_in_flight_cndtr_settling() {
+        static mut BUF: [[i16; 8]; 2] = [[0; 8]; 2];
+        let buf_ptr = &raw mut BUF;
+        let buf: &'static mut [[i16; 8]; 2] = unsafe { &mut *buf_ptr };
+
+        let dma_en = Cell::new(false);
+        let idle = Cell::new(0);
+        let target = MockTarget {
+            dma_enabled: &dma_en,
+            idle_waits: &idle,
+        };
+
+        let mut circ = CircularTransfer::start_tx(
+            MockChannel::default(),
+            target,
+            buf,
+            Config::new().half_transfer_interrupt(true),
+        );
+
+        // First half completes (HTIF); DMA enters Second half (`ndtr` counts down 8 -> 1).
+        // Simulate an in-flight beat: first `remaining()` read returns 6, then settles to 5
+        // (`already = 8 - 5 = 3`, odd mid-frame index!).
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.remaining = 5;
+        circ.inner_mut().ch.in_flight_jitter.set(1);
+
+        let finished = circ.take_half().unwrap().expect("First half ready");
+        assert_eq!(finished.half(), Half::First);
+
+        let tail_cfg = Config::new()
+            .priority(Priority::VeryHigh)
+            .transfer_complete_interrupt(true);
+        let OneshotTail::Started(mut xfer) = circ
+            .into_oneshot_tx(finished, 6, tail_cfg)
+            .expect("into_oneshot_tx succeeds")
+        else {
+            panic!("expected Started");
+        };
+
+        // Must have reconfigured without calling `disable_and_clear` (DMAMUX/PAR preserved),
+        // re-enabled TXDMAEN, and advanced MAR by `already = 3` items with `NDTR = 6 - 3 = 3`.
+        assert!(dma_en.get());
+        assert_eq!(xfer.inner().ch.reconfigure_count, 1);
+        assert_eq!(xfer.inner().ch.disable_count, 0);
+        let raw = xfer.inner().ch.last_transfer.unwrap();
+        assert!(!raw.circular);
+        assert_eq!(raw.count, 3);
+        assert_eq!(raw.memory_addr, dma_addr(unsafe { &raw const BUF[1][3] }));
+        assert_eq!(raw.config, tail_cfg);
+
+        xfer.inner_mut().ch.tcif = true;
+        let (_ch, _target, _buf) = xfer.wait().expect("tail finishes");
+        assert!(!dma_en.get());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_into_oneshot_tx_zero_prefetched_already_completed_and_errors() {
+        static mut BUF: [[i16; 4]; 2] = [[0; 4]; 2];
+        let buf_ptr = &raw mut BUF;
+        let mut buf: &'static mut [[i16; 4]; 2] = unsafe { &mut *buf_ptr };
+
+        // 1. `already == 0` when `tail_half == Half::First` (`finished_half == Second`, `ndtr == 8`).
+        let mut circ =
+            CircularTransfer::start_tx(MockChannel::default(), NonDebugTx, buf, Config::default());
+        circ.inner_mut().ch.tcif = true;
+        circ.inner_mut().ch.remaining = 8;
+        let second = circ.take_half().unwrap().expect("Second half");
+        let tail = circ
+            .into_oneshot_tx(second, 2, Config::default())
+            .map_err(|(_, e)| e)
+            .expect("already == 0");
+        // Verify Debug works even when target (`NonDebugTx`) does not implement Debug.
+        let _ = core::format_args!("{tail:?}");
+        let OneshotTail::Started(mut xfer) = tail else {
+            panic!("expected Started");
+        };
+        assert_eq!(xfer.inner().ch.last_transfer.unwrap().count, 2);
+        assert_eq!(
+            xfer.inner().ch.last_transfer.unwrap().memory_addr,
+            dma_addr(unsafe { &raw const BUF[0][0] })
+        );
+        xfer.inner_mut().ch.tcif = true;
+        let (ch, target, recovered) = xfer.wait().unwrap();
+        buf = recovered;
+
+        // 2. `already >= tail_len` (`already = 3 >= tail_len = 2`) -> `AlreadyCompleted`.
+        let mut circ = CircularTransfer::start_tx(ch, target, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.remaining = 1; // Second half: already = 4 - 1 = 3
+        let first = circ.take_half().unwrap().expect("First half");
+        let OneshotTail::AlreadyCompleted((ch, target, recovered)) = circ
+            .into_oneshot_tx(first, 2, Config::default())
+            .map_err(|(_, e)| e)
+            .expect("already >= M")
+        else {
+            panic!("expected AlreadyCompleted");
+        };
+        assert!(!ch.enabled);
+        buf = recovered;
+
+        // 3. `tail_len == 0` with `already == 0` -> `AlreadyCompleted`.
+        let mut circ = CircularTransfer::start_tx(ch, target, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.remaining = 4; // Second half: already = 0
+        let first = circ.take_half().unwrap().expect("First half");
+        let OneshotTail::AlreadyCompleted((ch, target, recovered)) = circ
+            .into_oneshot_tx(first, 0, Config::default())
+            .map_err(|(_, e)| e)
+            .expect("M == 0")
+        else {
+            panic!("expected AlreadyCompleted");
+        };
+        buf = recovered;
+
+        // 4. `tail_len > N` -> `Err((_, Error::OutOfBounds))`.
+        let mut circ = CircularTransfer::start_tx(ch, target, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.remaining = 4;
+        let first = circ.take_half().unwrap().expect("First half");
+        let ((ch, target, recovered), err) = circ
+            .into_oneshot_tx(first, 5, Config::default())
+            .expect_err("tail_len > N must fail");
+        assert_eq!(err, Error::OutOfBounds);
+        assert!(!ch.enabled);
+        buf = recovered;
+
+        // 5. Lapped overrun (`tcif` set while `First` was leased) -> `Err((_, Error::Overrun))`.
+        let mut circ = CircularTransfer::start_tx(ch, target, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.remaining = 4;
+        let first = circ.take_half().unwrap().expect("First half");
+        // Hardware finishes Second half and wraps back into First half before handoff.
+        circ.inner_mut().ch.tcif = true;
+        circ.inner_mut().ch.remaining = 7;
+        let ((ch, target, recovered), err) = circ
+            .into_oneshot_tx(first, 2, Config::default())
+            .expect_err("lapped tail must report Overrun");
+        assert_eq!(err, Error::Overrun);
+        assert!(!ch.enabled);
+        buf = recovered;
+
+        // 6. Bus error (`teif` + `enabled = false`) -> `Err((_, Error::Transfer))`.
+        let mut circ = CircularTransfer::start_tx(ch, target, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.remaining = 3;
+        let first = circ.take_half().unwrap().expect("First half");
+        circ.inner_mut().ch.teif = true;
+        circ.inner_mut().ch.enabled = false;
+        let ((ch, _target, _recovered), err) = circ
+            .into_oneshot_tx(first, 2, Config::default())
+            .expect_err("bus fault must report Transfer");
+        assert_eq!(err, Error::Transfer);
+        assert!(!ch.enabled);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    #[should_panic(expected = "HalfBuf passed to into_oneshot_tx does not belong")]
+    fn test_into_oneshot_tx_foreign_halfbuf_panics() {
+        static mut BUF_A: [[i16; 4]; 2] = [[0; 4]; 2];
+        static mut BUF_B: [[i16; 4]; 2] = [[0; 4]; 2];
+        let buf_a_ptr = &raw mut BUF_A;
+        let buf_b_ptr = &raw mut BUF_B;
+        let buf_a: &'static mut [[i16; 4]; 2] = unsafe { &mut *buf_a_ptr };
+        let buf_b: &'static mut [[i16; 4]; 2] = unsafe { &mut *buf_b_ptr };
+
+        let mut circ_a =
+            CircularTransfer::start_tx(MockChannel::default(), DummyTx, buf_a, Config::default());
+        let mut circ_b =
+            CircularTransfer::start_tx(MockChannel::default(), DummyTx, buf_b, Config::default());
+
+        circ_a.inner_mut().ch.htif = true;
+        circ_b.inner_mut().ch.htif = true;
+        let _half_a = circ_a.take_half().unwrap().unwrap();
+        let half_b = circ_b.take_half().unwrap().unwrap();
+
+        let _ = circ_a.into_oneshot_tx(half_b, 2, Config::default());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_into_oneshot_tx_quiesces_before_reading_cndtr() {
+        static mut BUF: [[i16; 4]; 2] = [[0; 4]; 2];
+        let buf_ptr = &raw mut BUF;
+        let buf: &'static mut [[i16; 4]; 2] = unsafe { &mut *buf_ptr };
+
+        struct OrderTarget<'a> {
+            log: &'a Cell<u32>,
+        }
+        impl OrderTarget<'_> {
+            fn push(&self, code: u32) {
+                self.log.set((self.log.get() << 4) | code);
+            }
+        }
+        impl sealed::TxTarget<i16> for OrderTarget<'_> {
+            const REQUEST: Request = Request::Spi1Tx;
+            fn peripheral_address(&self) -> u32 {
+                0x4001_300C
+            }
+            fn enable_tx_dma(&mut self) {
+                self.push(0x5);
+            }
+            fn disable_tx_dma(&mut self) {
+                self.push(0x1);
+            }
+            fn quiesce_tx_dma(&self) {
+                self.push(0x2);
+            }
+        }
+        impl TxTarget<i16> for OrderTarget<'_> {}
+
+        struct OrderChannel<'a> {
+            log: &'a Cell<u32>,
+            logged_rem: Cell<bool>,
+            inner: MockChannel,
+        }
+        impl channel_sealed::DmaChannel for OrderChannel<'_> {
+            unsafe fn configure_and_enable(&mut self, transfer: &RawTransfer) {
+                unsafe { self.inner.configure_and_enable(transfer) };
+            }
+            unsafe fn reconfigure_oneshot(&mut self, memory_addr: u32, count: u16, config: Config) {
+                self.log.set((self.log.get() << 4) | 0x4);
+                unsafe { self.inner.reconfigure_oneshot(memory_addr, count, config) };
+            }
+            fn disable_and_clear(&mut self) {
+                self.inner.disable_and_clear();
+            }
+            fn is_enabled(&self) -> bool {
+                self.inner.is_enabled()
+            }
+            fn remaining(&self) -> u16 {
+                if !self.logged_rem.replace(true) {
+                    self.log.set((self.log.get() << 4) | 0x3);
+                }
+                self.inner.remaining()
+            }
+            fn flags(&self) -> ChannelFlags {
+                self.inner.flags()
+            }
+            fn clear_transfer_complete(&mut self) {
+                self.inner.clear_transfer_complete();
+            }
+            fn clear_half_transfer(&mut self) {
+                self.inner.clear_half_transfer();
+            }
+            fn clear_transfer_error(&mut self) {
+                self.inner.clear_transfer_error();
+            }
+        }
+        impl DmaChannel for OrderChannel<'_> {}
+
+        let log = Cell::new(0u32);
+        let ch = OrderChannel {
+            log: &log,
+            logged_rem: Cell::new(false),
+            inner: MockChannel::default(),
+        };
+        let mut circ =
+            CircularTransfer::start_tx(ch, OrderTarget { log: &log }, buf, Config::default());
+        // Reset log after start_tx so we only observe into_oneshot_tx's handoff sequence.
+        log.set(0);
+        circ.inner_mut().ch.inner.htif = true;
+        circ.inner_mut().ch.inner.remaining = 3;
+        let first = circ.take_half().unwrap().unwrap();
+        let OneshotTail::Started(mut xfer) = circ
+            .into_oneshot_tx(first, 3, Config::default())
+            .map_err(|(_, e)| e)
+            .expect("handoff succeeds")
+        else {
+            panic!("expected Started");
+        };
+        // Exact required sequence: disable_tx_dma (1) -> quiesce_tx_dma (2) -> remaining (3)
+        // -> reconfigure_oneshot (4) -> enable_tx_dma (5).
+        assert_eq!(log.get(), 0x12345);
+        xfer.inner_mut().ch.inner.tcif = true;
+        let _ = xfer.wait().expect("tail completes");
     }
 }

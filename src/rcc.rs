@@ -1,4 +1,5 @@
 pub mod config;
+pub mod i2s;
 pub mod lptim;
 mod reset_enable;
 
@@ -105,6 +106,7 @@ impl RccExt for RCC {
             pclk: clocks.pclk,
             pllp_clk: clocks.pllp_clk,
             pllq_clk: clocks.pllq_clk,
+            i2s_ckin: None,
         }
     }
 }
@@ -227,6 +229,7 @@ pub struct Rcc {
     pclk: HertzU32,
     pllp_clk: Option<HertzU32>,
     pllq_clk: Option<HertzU32>,
+    i2s_ckin: Option<HertzU32>,
 }
 
 impl Rcc {
@@ -271,6 +274,44 @@ impl Rcc {
     #[must_use]
     pub fn pllq_clk(&self) -> Option<HertzU32> {
         self.pllq_clk
+    }
+
+    /// Configures `pin` (`PA12` or `PC9`) as the external `I2S_CKIN` clock input at `freq`.
+    ///
+    /// Consumes `pin` so the alternate-function assignment remains valid while [`i2s::I2sClock::Ckin`]
+    /// is selected. Because obtaining `pin` requires `GPIOx::split(&mut rcc)`, port reset has
+    /// already completed before this call configures the pin mux.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `freq` is `0 Hz` or if an `I2S_CKIN` pin has already been configured.
+    pub fn enable_i2s_ckin<PIN: i2s::I2sCkinPin>(&mut self, mut pin: PIN, freq: HertzU32) {
+        assert!(freq.to_Hz() > 0, "I2S_CKIN frequency must be non-zero");
+        assert!(
+            self.i2s_ckin.is_none(),
+            "I2S_CKIN pin is already configured"
+        );
+        pin.setup();
+        self.i2s_ckin = Some(freq);
+    }
+
+    /// Returns the configured external `I2S_CKIN` clock frequency, if enabled via
+    /// [`Self::enable_i2s_ckin`].
+    #[must_use]
+    pub fn i2s_ckin(&self) -> Option<HertzU32> {
+        self.i2s_ckin
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(rcc: RCC, pclk: HertzU32) -> Self {
+        Self {
+            rcc,
+            sysclk: pclk,
+            pclk,
+            pllp_clk: None,
+            pllq_clk: None,
+            i2s_ckin: None,
+        }
     }
 }
 
@@ -451,5 +492,31 @@ mod test {
     #[should_panic(expected = "Config::with_pll requires at least one PLL output")]
     fn test_with_pll_no_outputs_panics() {
         let _ = Config::default().with_pll(PllConfig::new(2, 12));
+    }
+
+    struct MockCkinPin;
+    impl i2s::sealed::I2sCkinPin for MockCkinPin {
+        fn setup(&mut self) {}
+    }
+    impl i2s::I2sCkinPin for MockCkinPin {}
+
+    #[test]
+    #[allow(unsafe_code)]
+    #[should_panic(expected = "I2S_CKIN frequency must be non-zero")]
+    fn test_enable_i2s_ckin_zero_hz_panics() {
+        let raw_rcc = unsafe { core::mem::MaybeUninit::<RCC>::zeroed().assume_init() };
+        let mut rcc = Rcc::new_for_test(raw_rcc, HertzU32::MHz(16));
+        rcc.enable_i2s_ckin(MockCkinPin, HertzU32::from_raw(0));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    #[should_panic(expected = "I2S_CKIN pin is already configured")]
+    fn test_enable_i2s_ckin_twice_panics() {
+        let raw_rcc = unsafe { core::mem::MaybeUninit::<RCC>::zeroed().assume_init() };
+        let mut rcc = Rcc::new_for_test(raw_rcc, HertzU32::MHz(16));
+        rcc.enable_i2s_ckin(MockCkinPin, HertzU32::from_raw(12_288_000));
+        assert_eq!(rcc.i2s_ckin(), Some(HertzU32::from_raw(12_288_000)));
+        rcc.enable_i2s_ckin(MockCkinPin, HertzU32::from_raw(11_289_600));
     }
 }

@@ -1,11 +1,11 @@
 use crate::pac::rcc::{AHBENR, AHBRSTR, APBENR1, APBENR2, APBRSTR1, APBRSTR2, IOPENR, IOPRSTR};
 use crate::pac::{
-    ADC, DMA1, GPIOA, GPIOB, GPIOC, GPIOD, GPIOF, I2C1, I2C2, LPTIM1, LPTIM2, PWR, TIM1, TIM2,
-    TIM3, TIM6, TIM7, USART1, USART2, USART3, USART4,
+    ADC, DMA1, GPIOA, GPIOB, GPIOC, GPIOD, GPIOF, I2C1, I2C2, LPTIM1, LPTIM2, PWR, SPI1, SPI2,
+    TIM1, TIM2, TIM3, TIM6, TIM7, USART1, USART2, USART3, USART4,
 };
 
 #[cfg(feature = "stm32g0b1")]
-use crate::pac::{CRS, DMA2, GPIOE, I2C3, TIM4, USART5, USART6, USB};
+use crate::pac::{CRS, DMA2, GPIOE, I2C3, SPI3, TIM4, USART5, USART6, USB};
 
 use super::{Rcc, ResetEnable};
 
@@ -73,6 +73,9 @@ reset_enable!(USART5, APB1, usart5en, usart5rst); // 8
 reset_enable!(USART6, APB1, usart6en, usart6rst); // 9
 #[cfg(feature = "stm32g0b1")]
 reset_enable!(USB, APB1, usben, usbrst); // 13
+reset_enable!(SPI2, APB1, spi2en, spi2rst); // 14
+#[cfg(feature = "stm32g0b1")]
+reset_enable!(SPI3, APB1, spi3en, spi3rst); // 15
 #[cfg(feature = "stm32g0b1")]
 reset_enable!(CRS, APB1, crsen, crsrst); // 16
 reset_enable!(USART2, APB1, usart2en, usart2rst); // 17
@@ -88,6 +91,7 @@ reset_enable!(LPTIM1, APB1, lptim1en, lptim1rst); // 31
 
 // APB2 devices
 reset_enable!(TIM1, APB2, tim1en, tim1rst); // 11
+reset_enable!(SPI1, APB2, spi1en, spi1rst); // 12
 reset_enable!(USART1, APB2, usart1en, usart1rst); // 14
 reset_enable!(ADC, APB2, adcen, adcrst); // 20
 

@@ -154,7 +154,7 @@ pub struct ChannelFlags {
 }
 
 pub(crate) mod sealed {
-    use super::{ChannelFlags, Event, RawTransfer};
+    use super::{ChannelFlags, Config, Event, RawTransfer};
 
     pub trait DmaChannel {
         /// Configures `DMAMUX` and channel registers, then enables the channel.
@@ -166,6 +166,22 @@ pub(crate) mod sealed {
         /// finishes or [`Self::disable_and_clear`] returns.
         #[allow(unsafe_code)]
         unsafe fn configure_and_enable(&mut self, transfer: &RawTransfer);
+
+        /// Switches an already-routed channel (`DMAMUX` and `DMA_CPARx` preserved) to a
+        /// non-circular transfer of `count` items (`count >= 1`) starting at `memory_addr`.
+        ///
+        /// Disables `EN` (waiting for `EN == 0`), clears `DMA_ISR` flags, updates `DMA_CMARx`,
+        /// `DMA_CNDTRx`, and `DMA_CCRx` (`CIRC = 0`, preserving `DIR`, `PSIZE`/`MSIZE`,
+        /// `PINC`/`MINC`), issues a `SeqCst` compiler fence, and re-enables `EN = 1` in
+        /// separate `DMA_CCRx` writes (RM0444 §10.4.5).
+        ///
+        /// # Safety
+        ///
+        /// Peripheral `DMA` request generation must already be disabled so no master-port beat
+        /// is active while `EN` clears, and `memory_addr` must remain valid, aligned, and
+        /// alias-free for `count` items until completion or [`Self::disable_and_clear`].
+        #[allow(unsafe_code)]
+        unsafe fn reconfigure_oneshot(&mut self, memory_addr: u32, count: u16, config: Config);
 
         /// Disables the channel, waits for `EN == 0`, clears interrupts and flags, unroutes
         /// `DMAMUX`, and issues a `SeqCst` compiler fence.
@@ -200,6 +216,9 @@ pub(crate) mod sealed {
                 Event::TransferError => self.clear_transfer_error(),
             }
         }
+
+        #[cfg(test)]
+        fn sim_set_state(&mut self, _remaining: u16, _htif: bool, _tcif: bool) {}
     }
 }
 
@@ -317,6 +336,58 @@ macro_rules! impl_dma_controller {
                 });
 
                 // Publish prior CPU writes to RAM before hardware starts reading.
+                compiler_fence(Ordering::SeqCst);
+                ch.cr().modify(|_, w| w.en().enabled());
+            }
+
+            #[allow(unsafe_code)]
+            unsafe fn reconfigure_oneshot_ch(
+                ch_idx: u8,
+                memory_addr: u32,
+                count: u16,
+                config: Config,
+            ) {
+                debug_assert!(count >= 1);
+                // SAFETY: Caller owns channel `ch_idx` exclusively and stopped peripheral DMA requests.
+                let rb = unsafe { &*$DMA::ptr() };
+                let ch = rb.ch(usize::from(ch_idx));
+
+                // RM0444 §10.4.5: disable, reconfigure, and re-enable via separate CCR writes.
+                loop {
+                    ch.cr().modify(|_, w| w.en().disabled());
+                    if ch.cr().read().en().is_disabled() {
+                        break;
+                    }
+                }
+                rb.ifcr().write(|w| w.cgif(ch_idx).clear());
+
+                ch.mar().write(|w| unsafe { w.ma().bits(memory_addr) });
+                ch.ndtr().write(|w| w.ndt().set(count));
+                ch.cr().modify(|_, w| {
+                    let w = match config.priority {
+                        Priority::Low => w.pl().low(),
+                        Priority::Medium => w.pl().medium(),
+                        Priority::High => w.pl().high(),
+                        Priority::VeryHigh => w.pl().very_high(),
+                    };
+                    let w = if config.transfer_complete_interrupt {
+                        w.tcie().enabled()
+                    } else {
+                        w.tcie().disabled()
+                    };
+                    let w = if config.half_transfer_interrupt {
+                        w.htie().enabled()
+                    } else {
+                        w.htie().disabled()
+                    };
+                    let w = if config.transfer_error_interrupt {
+                        w.teie().enabled()
+                    } else {
+                        w.teie().disabled()
+                    };
+                    w.circ().disabled().mem2mem().disabled().en().disabled()
+                });
+
                 compiler_fence(Ordering::SeqCst);
                 ch.cr().modify(|_, w| w.en().enabled());
             }
@@ -450,6 +521,19 @@ macro_rules! impl_dma_controller {
                         const MUX_CH: u8 = $mux_offset + CH_IDX;
                         // SAFETY: Delegated to caller's safety contract; `self` uniquely owns `CH_IDX`.
                         unsafe { configure_and_enable_ch(CH_IDX, MUX_CH, transfer) };
+                    }
+
+                    #[inline]
+                    #[allow(unsafe_code)]
+                    unsafe fn reconfigure_oneshot(
+                        &mut self,
+                        memory_addr: u32,
+                        count: u16,
+                        config: Config,
+                    ) {
+                        const CH_IDX: u8 = $num - 1;
+                        // SAFETY: Delegated to caller's safety contract; `self` uniquely owns `CH_IDX`.
+                        unsafe { reconfigure_oneshot_ch(CH_IDX, memory_addr, count, config) };
                     }
 
                     #[inline]

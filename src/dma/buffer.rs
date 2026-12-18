@@ -4,7 +4,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 /// Hardware data width (`DMA_CCRx.PSIZE` / `MSIZE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WordSize {
     Bits8,
     Bits16,
@@ -20,7 +20,7 @@ pub(crate) mod sealed {
 }
 
 /// Sealed trait for primitive integer types transferable by `DMA` (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`).
-pub trait Word: sealed::Word + Copy + 'static {}
+pub trait Word: sealed::Word + Copy + Send + Sync + 'static {}
 
 macro_rules! impl_word {
     ($($ty:ty => $size:ident),+ $(,)?) => {
@@ -164,7 +164,7 @@ unsafe impl<W: Word, const N: usize> WriteBuffer<W> for &'static mut [[W; N]; 2]
 ///
 /// Allows byte-oriented peripherals (such as 8-bit `SPI` Flash) to transfer directly into
 /// or out of wider-word buffers (such as a 16-bit `I2S` [`HalfBuf<i16, N>`]) without copying.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct BytesBuf<B, W> {
     buf: B,
     _word: PhantomData<W>,
