@@ -1120,14 +1120,6 @@ impl<I2S: Instance, DIR> I2s<I2S, DIR> {
     }
 }
 
-#[inline(always)]
-fn delay_cycles(cycles: u32) {
-    #[cfg(target_arch = "arm")]
-    cortex_m::asm::delay(cycles);
-    #[cfg(not(target_arch = "arm"))]
-    let _ = cycles;
-}
-
 /// Returns the Master-`TX` bit-clock drain delay after `SPI_SR.TXE == 1` before clearing `I2SE`.
 ///
 /// The `I2S` shift register is always 16 bits wide (RM0444 §35.7.1 Figure 371):
@@ -1221,7 +1213,7 @@ impl<I2S: Instance> I2sTx<I2S> {
             // Delay for the precomputed remaining bits of the active half-word/slot so we do not
             // clock an extra underflow half-slot into the next channel before clearing I2SE.
             if self.disable_delay_cycles > 0 {
-                delay_cycles(self.disable_delay_cycles);
+                crate::rcc::delay_sysclk_cycles(self.disable_delay_cycles);
             }
         } else {
             for _ in 0..self.disable_poll_limit {
@@ -1334,7 +1326,7 @@ impl<I2S: Instance> I2sRx<I2S> {
         }
 
         if i2scfgr.i2scfg().is_master_rx() && self.disable_delay_cycles > 0 {
-            delay_cycles(self.disable_delay_cycles);
+            crate::rcc::delay_sysclk_cycles(self.disable_delay_cycles);
         }
 
         self.i2s.i2scfgr().modify(|_, w| w.i2se().disabled());

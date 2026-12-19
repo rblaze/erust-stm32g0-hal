@@ -323,13 +323,33 @@ pub(crate) fn us_to_cycles(us: u32, sysclk: HertzU32) -> u32 {
     u32::try_from(cycles).unwrap_or(u32::MAX)
 }
 
+/// Converts a duration in `SYSCLK` cycles to the iteration count passed to
+/// `cortex_m::asm::delay`.
+///
+/// On Cortex-M0+, the 8-byte-aligned `subs; bne` loop in `cortex-m` fits in a single
+/// 64-bit Flash buffer line and runs with zero wait states even at `64 MHz` (RM0444 §3.3.5),
+/// taking `3` `SYSCLK` cycles per iteration. Rounding up with `div_ceil(3)` keeps the
+/// return value non-zero for every `cycles > 0` (avoiding `asm::delay(0)`) while waiting
+/// at least `cycles` and at most `cycles + 4` `SYSCLK` cycles on `cortex-m 0.7.10`.
+#[must_use]
+pub(crate) const fn sysclk_cycles_to_delay_arg(cycles: u32) -> u32 {
+    cycles.div_ceil(3)
+}
+
+/// Busy-waits for at least `cycles` `SYSCLK` cycles on Cortex-M0+.
+#[inline(always)]
+pub(crate) fn delay_sysclk_cycles(cycles: u32) {
+    let arg = sysclk_cycles_to_delay_arg(cycles);
+    // Guard against `arg == 0` so `asm::delay` is never called with zero iterations.
+    if arg > 0 {
+        #[cfg(target_arch = "arm")]
+        cortex_m::asm::delay(arg);
+    }
+}
+
 /// Busy-waits for at least `us` microseconds at the given `sysclk` frequency.
 pub(crate) fn delay_us(us: u32, sysclk: HertzU32) {
-    let cycles = us_to_cycles(us, sysclk);
-    // Guard against `cycles == 0` so `asm::delay` is never called with zero iterations.
-    if cycles > 0 {
-        cortex_m::asm::delay(cycles);
-    }
+    delay_sysclk_cycles(us_to_cycles(us, sysclk));
 }
 
 #[cfg(test)]
@@ -347,6 +367,32 @@ mod test {
         assert_eq!(us_to_cycles(2_000, HertzU32::from_raw(57_333_333)), 114_667);
         // Large delays saturate cleanly at u32::MAX instead of overflowing.
         assert_eq!(us_to_cycles(u32::MAX, HertzU32::MHz(64)), u32::MAX);
+    }
+
+    #[test]
+    fn test_sysclk_cycles_to_delay_arg() {
+        assert_eq!(sysclk_cycles_to_delay_arg(0), 0);
+        for cycles in 1..=3 {
+            assert_eq!(sysclk_cycles_to_delay_arg(cycles), 1);
+        }
+        for cycles in 4..=6 {
+            assert_eq!(sysclk_cycles_to_delay_arg(cycles), 2);
+        }
+        assert_eq!(sysclk_cycles_to_delay_arg(635), 212);
+        assert_eq!(sysclk_cycles_to_delay_arg(u32::MAX), u32::MAX.div_ceil(3));
+
+        for cycles in [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 635, u32::MAX] {
+            let arg = sysclk_cycles_to_delay_arg(cycles);
+            let iter_cycles = u64::from(arg) * 3;
+            assert!(iter_cycles >= u64::from(cycles));
+            assert!(iter_cycles <= u64::from(cycles) + 2);
+        }
+
+        // Exercise host no-op entry points cleanly.
+        delay_sysclk_cycles(0);
+        delay_sysclk_cycles(635);
+        delay_us(0, HertzU32::MHz(16));
+        delay_us(20, HertzU32::MHz(16));
     }
 
     #[test]
