@@ -879,22 +879,24 @@ impl<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize>
                 return Err(((inner.ch, inner.target, buf), Error::Transfer));
             }
 
-            // 4. Detect circular wrap-around past `tail_half` back into `finished_half`.
-            let ndtr_in_tail = match tail_half {
-                Half::First => ndtr > N && ndtr <= 2 * N,
-                Half::Second => ndtr >= 1 && ndtr <= N,
+            // 4. Compute how many elements (`0..=N`) of `tail_half` were already prefetched,
+            //    rejecting circular wrap-around past `tail_half` back into `finished_half`.
+            let already = if inner.state.was_lapped_while_leased() {
+                None
+            } else {
+                match (tail_half, flags.htif, flags.tcif) {
+                    (Half::First, false, false) if ndtr > N && ndtr <= 2 * N => Some(2 * N - ndtr),
+                    (Half::First, true, false) if ndtr == N => Some(N),
+                    (Half::Second, false, false) if ndtr >= 1 && ndtr <= N => Some(N - ndtr),
+                    (Half::Second, false, true) if ndtr == 2 * N => Some(N),
+                    _ => None,
+                }
             };
-            if inner.state.was_lapped_while_leased() || flags.htif || flags.tcif || !ndtr_in_tail {
+            let Some(already) = already else {
                 inner.ch.disable_and_clear();
                 // SAFETY: `DMA` is disabled and no `HalfBuf` lease remains.
                 let buf = unsafe { &mut *inner.buf.as_ptr() };
                 return Err(((inner.ch, inner.target, buf), Error::Overrun));
-            }
-
-            // 5. Compute how many elements (`0..N`) of `tail_half` were already prefetched.
-            let already = match tail_half {
-                Half::First => 2 * N - ndtr,
-                Half::Second => N - ndtr,
             };
 
             if already >= tail_len {
@@ -2148,5 +2150,131 @@ mod test {
         assert_eq!(log.get(), 0x12345);
         xfer.inner_mut().ch.inner.tcif = true;
         let _ = xfer.wait().expect("tail completes");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_into_oneshot_tx_exact_full_tail_boundary_and_wrap_overruns() {
+        const N: usize = 4;
+        static mut BUF: [[i16; N]; 2] = [[0; N]; 2];
+        let buf_ptr = &raw mut BUF;
+        let mut buf: &'static mut [[i16; N]; 2] = unsafe { &mut *buf_ptr };
+        let mut ch = MockChannel::default();
+
+        // 1. Exact `already == N` on `Half::Second` (`ndtr == 2 * N`, `tcif && !htif`) for `tail_len == N` and `< N`.
+        for tail_len in [N, N - 1] {
+            let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+            circ.inner_mut().ch.htif = true;
+            circ.inner_mut().ch.remaining = N as u16;
+            let first = circ.take_half().unwrap().expect("First half");
+            circ.inner_mut().ch.tcif = true;
+            circ.inner_mut().ch.htif = false;
+            circ.inner_mut().ch.remaining = (2 * N) as u16;
+            let OneshotTail::AlreadyCompleted((recovered_ch, _target, recovered_buf)) = circ
+                .into_oneshot_tx(first, tail_len, Config::default())
+                .map_err(|(_, e)| e)
+                .expect("exact already == N on Second tail must complete cleanly")
+            else {
+                panic!("expected AlreadyCompleted");
+            };
+            assert!(!recovered_ch.enabled);
+            assert!(!recovered_ch.tcif);
+            assert!(!recovered_ch.htif);
+            ch = recovered_ch;
+            buf = recovered_buf;
+        }
+
+        // 2. Exact `already == N` on `Half::First` (`ndtr == N`, `htif && !tcif`) for `tail_len == N` and `< N`.
+        for tail_len in [N, N - 1] {
+            let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+            circ.inner_mut().ch.tcif = true;
+            circ.inner_mut().ch.remaining = (2 * N) as u16;
+            let second = circ.take_half().unwrap().expect("Second half");
+            circ.inner_mut().ch.htif = true;
+            circ.inner_mut().ch.tcif = false;
+            circ.inner_mut().ch.remaining = N as u16;
+            let OneshotTail::AlreadyCompleted((recovered_ch, _target, recovered_buf)) = circ
+                .into_oneshot_tx(second, tail_len, Config::default())
+                .map_err(|(_, e)| e)
+                .expect("exact already == N on First tail must complete cleanly")
+            else {
+                panic!("expected AlreadyCompleted");
+            };
+            assert!(!recovered_ch.enabled);
+            assert!(!recovered_ch.htif);
+            assert!(!recovered_ch.tcif);
+            ch = recovered_ch;
+            buf = recovered_buf;
+        }
+
+        // 3. `already == N + 1` on `Half::Second` -> Overrun.
+        let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        let first = circ.take_half().unwrap().expect("First half");
+        circ.inner_mut().ch.tcif = true;
+        circ.inner_mut().ch.htif = false;
+        circ.inner_mut().ch.remaining = (2 * N - 1) as u16;
+        let ((recovered_ch, _target, recovered_buf), err) = circ
+            .into_oneshot_tx(first, N, Config::default())
+            .expect_err("already == N + 1 on Second tail must overrun");
+        assert_eq!(err, Error::Overrun);
+        ch = recovered_ch;
+        buf = recovered_buf;
+
+        // 4. `already == N + 1` on `Half::First` -> Overrun.
+        let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+        circ.inner_mut().ch.tcif = true;
+        let second = circ.take_half().unwrap().expect("Second half");
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.tcif = false;
+        circ.inner_mut().ch.remaining = (N - 1) as u16;
+        let ((recovered_ch, _target, recovered_buf), err) = circ
+            .into_oneshot_tx(second, N, Config::default())
+            .expect_err("already == N + 1 on First tail must overrun");
+        assert_eq!(err, Error::Overrun);
+        ch = recovered_ch;
+        buf = recovered_buf;
+
+        // 5. Full `2 * N` lap (`htif && tcif`) on `Half::Second` and `Half::First` -> Overrun.
+        let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        let first = circ.take_half().unwrap().expect("First half");
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.tcif = true;
+        circ.inner_mut().ch.remaining = (2 * N) as u16;
+        let ((recovered_ch, _target, recovered_buf), err) = circ
+            .into_oneshot_tx(first, N, Config::default())
+            .expect_err("both flags set on Second tail must overrun");
+        assert_eq!(err, Error::Overrun);
+        ch = recovered_ch;
+        buf = recovered_buf;
+
+        let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+        circ.inner_mut().ch.tcif = true;
+        let second = circ.take_half().unwrap().expect("Second half");
+        circ.inner_mut().ch.htif = true;
+        circ.inner_mut().ch.tcif = true;
+        circ.inner_mut().ch.remaining = N as u16;
+        let ((recovered_ch, _target, recovered_buf), err) = circ
+            .into_oneshot_tx(second, N, Config::default())
+            .expect_err("both flags set on First tail must overrun");
+        assert_eq!(err, Error::Overrun);
+        ch = recovered_ch;
+        buf = recovered_buf;
+
+        // 6. Sticky `was_lapped_while_leased()` after an extra `take_half()` clears `TCIF` -> Overrun.
+        let mut circ = CircularTransfer::start_tx(ch, DummyTx, buf, Config::default());
+        circ.inner_mut().ch.htif = true;
+        let first = circ.take_half().unwrap().expect("First half");
+        circ.inner_mut().ch.tcif = true;
+        circ.inner_mut().ch.remaining = (2 * N) as u16;
+        assert_eq!(circ.take_half().unwrap_err(), Error::Overrun);
+        assert!(!circ.inner().ch.tcif);
+        assert!(!circ.inner().ch.htif);
+        let ((recovered_ch, _target, _recovered_buf), err) = circ
+            .into_oneshot_tx(first, N, Config::default())
+            .expect_err("sticky lap while leased must overrun");
+        assert_eq!(err, Error::Overrun);
+        assert!(!recovered_ch.enabled);
     }
 }
