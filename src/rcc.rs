@@ -104,6 +104,7 @@ impl RccExt for RCC {
             rcc: self,
             sysclk: clocks.sysclk,
             pclk: clocks.pclk,
+            tim_pclk: clocks.tim_pclk,
             pllp_clk: clocks.pllp_clk,
             pllq_clk: clocks.pllq_clk,
             i2s_ckin: None,
@@ -123,6 +124,7 @@ fn set_flash_latency(flash: &mut FLASH, wait_states: u8) {
 struct ResolvedClocks {
     sysclk: HertzU32,
     pclk: HertzU32,
+    tim_pclk: HertzU32,
     pllp_clk: Option<HertzU32>,
     pllq_clk: Option<HertzU32>,
 }
@@ -159,13 +161,22 @@ fn resolve_clocks(config: &Config) -> ResolvedClocks {
             .and_then(PllConfig::r_freq)
             .expect("SysclkSource::Pllr requires PLLR output"),
     };
-    let pclk = HertzU32::from_raw(sysclk.to_Hz() / apb_divider(config.apb_prescaler));
+    let apb_div = apb_divider(config.apb_prescaler);
+    let pclk = HertzU32::from_raw(sysclk.to_Hz() / apb_div);
+    // RM0444 §5.2.13: TIMPCLK equals PCLK for PPRE = Div1, else 2 * PCLK.
+    // Dividing sysclk by (apb_div / 2) avoids losing 1 Hz when sysclk is odd.
+    let tim_pclk = if apb_div == 1 {
+        pclk
+    } else {
+        HertzU32::from_raw(sysclk.to_Hz() / (apb_div / 2))
+    };
     let pllp_clk = config.pll.as_ref().and_then(PllConfig::p_freq);
     let pllq_clk = config.pll.as_ref().and_then(PllConfig::q_freq);
 
     ResolvedClocks {
         sysclk,
         pclk,
+        tim_pclk,
         pllp_clk,
         pllq_clk,
     }
@@ -227,6 +238,7 @@ pub struct Rcc {
     rcc: RCC,
     sysclk: HertzU32,
     pclk: HertzU32,
+    tim_pclk: HertzU32,
     pllp_clk: Option<HertzU32>,
     pllq_clk: Option<HertzU32>,
     i2s_ckin: Option<HertzU32>,
@@ -262,6 +274,14 @@ impl Rcc {
     #[must_use]
     pub fn pclk(&self) -> HertzU32 {
         self.pclk
+    }
+
+    /// Returns the configured timer kernel clock (`TIMPCLK`) frequency.
+    ///
+    /// Equals `PCLK` when `PPRE` is `Div1`, or `2 * PCLK` otherwise (RM0444 §5.2.13).
+    #[must_use]
+    pub fn tim_pclk(&self) -> HertzU32 {
+        self.tim_pclk
     }
 
     /// Returns the `PLL` `P` output (`PLLPCLK`) frequency, if enabled.
@@ -308,6 +328,7 @@ impl Rcc {
             rcc,
             sysclk: pclk,
             pclk,
+            tim_pclk: pclk,
             pllp_clk: None,
             pllq_clk: None,
             i2s_ckin: None,
@@ -430,7 +451,38 @@ mod test {
         let resolved_hsi = resolve_clocks(&hsi_with_pllp);
         assert_eq!(resolved_hsi.sysclk, HertzU32::MHz(8));
         assert_eq!(resolved_hsi.pclk, HertzU32::MHz(2));
+        assert_eq!(resolved_hsi.tim_pclk, HertzU32::MHz(4));
         assert_eq!(resolved_hsi.pllp_clk, Some(HertzU32::MHz(48)));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_tim_pclk_across_apb_prescalers() {
+        let cases = [
+            (ApbPrescaler::Div1, 64_000_000, 64_000_000),
+            (ApbPrescaler::Div2, 32_000_000, 64_000_000),
+            (ApbPrescaler::Div4, 16_000_000, 32_000_000),
+            (ApbPrescaler::Div8, 8_000_000, 16_000_000),
+            (ApbPrescaler::Div16, 4_000_000, 8_000_000),
+        ];
+        for (prescaler, expected_pclk, expected_tim_pclk) in cases {
+            let cfg = Config::sysclk_pll(PllConfig::new(2, 16).with_r(2)).apb_prescaler(prescaler);
+            let resolved = resolve_clocks(&cfg);
+            assert_eq!(resolved.pclk, HertzU32::from_raw(expected_pclk));
+            assert_eq!(resolved.tim_pclk, HertzU32::from_raw(expected_tim_pclk));
+        }
+
+        // Odd-Hz PLLR SYSCLK (57_333_333 Hz) must not lose 1 Hz via intermediate truncation.
+        let odd_cfg = const {
+            Config::sysclk_pll(PllConfig::new(4, 43).with_r(3)).apb_prescaler(ApbPrescaler::Div2)
+        };
+        let resolved_odd = resolve_clocks(&odd_cfg);
+        assert_eq!(resolved_odd.pclk, HertzU32::from_raw(28_666_666));
+        assert_eq!(resolved_odd.tim_pclk, HertzU32::from_raw(57_333_333));
+
+        let raw_rcc = unsafe { core::mem::MaybeUninit::<RCC>::zeroed().assume_init() };
+        let rcc = Rcc::new_for_test(raw_rcc, HertzU32::MHz(16));
+        assert_eq!(rcc.tim_pclk(), HertzU32::MHz(16));
     }
 
     #[test]

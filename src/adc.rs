@@ -26,6 +26,10 @@ const T_ADCVREG_STUP_US: u32 = 20;
 /// (`t_start_vrefint`, DS12232 Table 24 / DS13560 Table 27).
 const T_START_VREFINT_US: u32 = 12;
 
+/// Minimum `PCLK` frequency (`280 kHz`) required for `f_ADC = PCLK / 2 >= 140 kHz`
+/// (DS12760 Table 58 / DS12231 Table 58 / DS13560 Table 63).
+const MIN_ADC_PCLK_HZ: u32 = 280_000;
+
 /// Extension trait for constraining and initializing the `ADC` peripheral.
 pub trait AdcExt {
     /// Enables and resets `ADC`, powers up its internal voltage regulator, and configures
@@ -34,7 +38,20 @@ pub trait AdcExt {
     /// External channels default to [`SampleTime::Cycles39_5`] on `SMP1`, while internal
     /// `VREFINT` (`Ch13`) is pinned to [`SampleTime::Cycles160_5`] on `SMP2` so `read_vref`
     /// always satisfies the `4 µs` minimum sampling time up to the `35 MHz` maximum `f_ADC`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rcc.pclk()` is below `280 kHz`, which would clock `ADC` below its
+    /// `140 kHz` minimum operating frequency under `CKMODE = PclkDiv2`.
     fn constrain(self, rcc: &mut Rcc) -> Adc;
+}
+
+fn assert_valid_adc_pclk(pclk: HertzU32) {
+    assert!(
+        pclk.to_Hz() >= MIN_ADC_PCLK_HZ,
+        "ADC requires PCLK >= 280 kHz for f_ADC = PCLK / 2 >= 140 kHz (got {} Hz)",
+        pclk.to_Hz()
+    );
 }
 
 /// Constrained `ADC` driver.
@@ -47,6 +64,7 @@ pub struct Adc {
 
 impl AdcExt for ADC {
     fn constrain(self, rcc: &mut Rcc) -> Adc {
+        assert_valid_adc_pclk(rcc.pclk());
         let sysclk = rcc.sysclk();
         ADC::enable(rcc);
         ADC::reset(rcc);
@@ -277,5 +295,25 @@ mod test {
         assert_eq!(raw_to_millivolts(2048, 3_300), 1_650);
         assert_eq!(raw_to_millivolts(4095, 3_300), 3_299);
         assert_eq!(raw_to_millivolts(4095, u16::MAX), 65_519);
+    }
+
+    #[test]
+    fn test_assert_valid_adc_pclk_accepts_in_spec() {
+        assert_valid_adc_pclk(HertzU32::from_raw(MIN_ADC_PCLK_HZ));
+        assert_valid_adc_pclk(HertzU32::MHz(16));
+        assert_valid_adc_pclk(HertzU32::MHz(64));
+    }
+
+    #[test]
+    #[should_panic(expected = "ADC requires PCLK >= 280 kHz")]
+    fn test_assert_valid_adc_pclk_rejects_below_min() {
+        assert_valid_adc_pclk(HertzU32::from_raw(MIN_ADC_PCLK_HZ - 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "ADC requires PCLK >= 280 kHz")]
+    fn test_assert_valid_adc_pclk_rejects_hsidiv64() {
+        // HSI16 / 64 = 250 kHz gives f_ADC = 125 kHz < 140 kHz minimum.
+        assert_valid_adc_pclk(HertzU32::kHz(250));
     }
 }
