@@ -279,7 +279,7 @@ pub(crate) mod sealed {
     }
 
     pub trait FrameWord: Word {
-        /// Maximum simultaneous frames allowed in flight (`< FIFO_CAPACITY`) during blocking
+        /// Maximum simultaneous frames allowed in flight (`<= RXFIFO_CAPACITY`) during blocking
         /// full-duplex loops so preemption can never cause an `RXFIFO` overrun.
         const MAX_IN_FLIGHT: usize;
 
@@ -326,7 +326,7 @@ pub(crate) mod sealed {
     }
 
     impl FrameWord for u16 {
-        const MAX_IN_FLIGHT: usize = 1;
+        const MAX_IN_FLIGHT: usize = 2;
 
         fn dummy_word(dummy: DummyValue) -> Self {
             match dummy {
@@ -761,8 +761,7 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
         let _ = self.spi.status();
     }
 
-    fn check_faults(&self) -> Result<(), Error> {
-        let sr = self.spi.status();
+    fn check_faults(&self, sr: StatusFlags) -> Result<(), Error> {
         if sr.fre {
             return Err(Error::FrameFormat);
         }
@@ -847,6 +846,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     /// Clocks `buf` by transmitting dummy words (`MINC = 0` from `.rodata`, zero SRAM cost) on
     /// `tx_ch` while receiving into `buf` on `rx_ch` with `rx_priority > tx_priority` so `TX`
     /// never outruns `RX`. `TCIE`/`HTIE` are routed exclusively to `rx_ch`.
+    ///
+    /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
+    /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
     pub fn read_dma<TXCH, RXCH, BUF>(
         self,
         tx_ch: TXCH,
@@ -863,6 +865,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     }
 
     /// Starts a 2-channel non-blocking Master `RX` `DMA` transfer into `range` within `buf`.
+    ///
+    /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
+    /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
     pub fn read_dma_range<TXCH, RXCH, BUF>(
         self,
         tx_ch: TXCH,
@@ -883,6 +888,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     ///
     /// Hardware reads `buf[i]` on `tx_ch` before shifting frame `i` onto `SCK`, so `rx_ch`
     /// overwrites `buf[i]` strictly after `tx_ch` has fetched it.
+    ///
+    /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
+    /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
     pub fn transfer_in_place_dma<TXCH, RXCH, BUF>(
         self,
         tx_ch: TXCH,
@@ -902,6 +910,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     ///
     /// Returns [`dma::Error::LengthMismatch`] without touching hardware if `tx_buf` and
     /// `rx_buf` have different element counts.
+    ///
+    /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
+    /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
     pub fn transfer_dma<TXCH, RXCH, TXBUF, RXBUF>(
         self,
         tx_ch: TXCH,
@@ -920,6 +931,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     }
 
     /// Starts a 2-channel non-blocking full-duplex `DMA` transfer over `range` of `tx_buf` and `rx_buf`.
+    ///
+    /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
+    /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
     pub fn transfer_dma_range<TXCH, RXCH, TXBUF, RXBUF>(
         self,
         tx_ch: TXCH,
@@ -1020,15 +1034,15 @@ impl<SPI: Instance, W: FrameWord> embedded_hal::spi::SpiBus<W> for Spi<SPI, W> {
 
         while rx_idx < total {
             let sr = self.spi.status();
+            self.check_faults(sr)?;
             if tx_idx < total && (tx_idx - rx_idx) < W::MAX_IN_FLIGHT && sr.txe {
                 W::write_dr(&self.spi, dummy);
                 tx_idx += 1;
             }
-            if self.spi.status().rxne {
+            if rx_idx < tx_idx && sr.rxne {
                 words[rx_idx] = W::read_dr(&self.spi);
                 rx_idx += 1;
             }
-            self.check_faults()?;
         }
         self.settle_and_drain();
         Ok(())
@@ -1045,15 +1059,15 @@ impl<SPI: Instance, W: FrameWord> embedded_hal::spi::SpiBus<W> for Spi<SPI, W> {
 
         while rx_idx < total {
             let sr = self.spi.status();
+            self.check_faults(sr)?;
             if tx_idx < total && (tx_idx - rx_idx) < W::MAX_IN_FLIGHT && sr.txe {
                 W::write_dr(&self.spi, words[tx_idx]);
                 tx_idx += 1;
             }
-            if self.spi.status().rxne {
+            if rx_idx < tx_idx && sr.rxne {
                 let _ = W::read_dr(&self.spi);
                 rx_idx += 1;
             }
-            self.check_faults()?;
         }
         self.settle_and_drain();
         Ok(())
@@ -1071,19 +1085,19 @@ impl<SPI: Instance, W: FrameWord> embedded_hal::spi::SpiBus<W> for Spi<SPI, W> {
 
         while rx_idx < total {
             let sr = self.spi.status();
+            self.check_faults(sr)?;
             if tx_idx < total && (tx_idx - rx_idx) < W::MAX_IN_FLIGHT && sr.txe {
                 let word = write.get(tx_idx).copied().unwrap_or(dummy);
                 W::write_dr(&self.spi, word);
                 tx_idx += 1;
             }
-            if self.spi.status().rxne {
+            if rx_idx < tx_idx && sr.rxne {
                 let incoming = W::read_dr(&self.spi);
                 if let Some(slot) = read.get_mut(rx_idx) {
                     *slot = incoming;
                 }
                 rx_idx += 1;
             }
-            self.check_faults()?;
         }
         self.settle_and_drain();
         Ok(())
@@ -1100,15 +1114,15 @@ impl<SPI: Instance, W: FrameWord> embedded_hal::spi::SpiBus<W> for Spi<SPI, W> {
 
         while rx_idx < total {
             let sr = self.spi.status();
+            self.check_faults(sr)?;
             if tx_idx < total && (tx_idx - rx_idx) < W::MAX_IN_FLIGHT && sr.txe {
                 W::write_dr(&self.spi, words[tx_idx]);
                 tx_idx += 1;
             }
-            if self.spi.status().rxne {
+            if rx_idx < tx_idx && sr.rxne {
                 words[rx_idx] = W::read_dr(&self.spi);
                 rx_idx += 1;
             }
-            self.check_faults()?;
         }
         self.settle_and_drain();
         Ok(())
@@ -2373,7 +2387,7 @@ mod test {
         assert_eq!(spi16.spi.cr2().read().ds().variant(), Some(DS::SixteenBit));
         assert!(spi16.spi.cr2().read().frxth().is_half());
         assert_eq!(<u8 as sealed::FrameWord>::MAX_IN_FLIGHT, 3);
-        assert_eq!(<u16 as sealed::FrameWord>::MAX_IN_FLIGHT, 1);
+        assert_eq!(<u16 as sealed::FrameWord>::MAX_IN_FLIGHT, 2);
 
         // Blocking u16 read clocks dummy 0xFFFF through 16-bit DR.
         let mut rx16 = [0u16; 2];
@@ -2588,5 +2602,100 @@ mod test {
             .expect("u16 transfer_dma starts");
         let (_spi16, _tx, _rx, _tb, _rb, fd_rem) = fd_xfer.stop();
         assert_eq!(fd_rem, 3);
+    }
+
+    #[test]
+    fn test_spi_u16_max_in_flight_preload_and_self_clearing_fre() {
+        use embedded_hal::spi::SpiBus;
+
+        struct ScriptedSpi {
+            rb: MaybeUninit<crate::pac::spi1::RegisterBlock>,
+            status_calls: Cell<usize>,
+            fre_on_call: usize,
+            observed_dr: [Cell<u16>; 12],
+        }
+        impl ScriptedSpi {
+            fn new(fre_on_call: usize) -> Self {
+                Self {
+                    rb: MaybeUninit::zeroed(),
+                    status_calls: Cell::new(0),
+                    fre_on_call,
+                    observed_dr: [const { Cell::new(0) }; 12],
+                }
+            }
+        }
+        impl ResetEnable for ScriptedSpi {
+            fn enable(_rcc: &mut Rcc) {}
+            fn disable(_rcc: &mut Rcc) {}
+            fn reset(_rcc: &mut Rcc) {}
+        }
+        impl sealed::Instance for ScriptedSpi {
+            const TX_REQUEST: Request = Request::Spi1Tx;
+            const RX_REQUEST: Request = Request::Spi1Rx;
+            fn cr1(&self) -> &crate::pac::spi1::CR1 {
+                unsafe { self.rb.assume_init_ref() }.cr1()
+            }
+            fn cr2(&self) -> &crate::pac::spi1::CR2 {
+                unsafe { self.rb.assume_init_ref() }.cr2()
+            }
+            fn dr(&self) -> &crate::pac::spi1::DR {
+                unsafe { self.rb.assume_init_ref() }.dr()
+            }
+            fn dr8(&self) -> &crate::pac::spi1::DR8 {
+                unsafe { self.rb.assume_init_ref() }.dr8()
+            }
+            fn status(&self) -> StatusFlags {
+                let call = self.status_calls.get();
+                self.status_calls.set(call + 1);
+                if call < self.observed_dr.len() {
+                    self.observed_dr[call].set(self.dr().read().dr().bits());
+                }
+                // Calls 0..3 are leading `settle_and_drain()` (`ftlvl_empty`, `frlvl_empty`, OVR clear).
+                // Call 3: loop iter 0 -> TXE only (writes 0x1111).
+                // Call 4: loop iter 1 -> TXE only (writes 0x2222).
+                // Call 5: loop iter 2 -> TXE only (must NOT write 0x3333; 2 already in flight).
+                // Calls 6..=8: TXE + RXNE (drains 3 words and writes 0x3333 on call 7).
+                let fre = call == self.fre_on_call;
+                let rxne = (6..=8).contains(&call);
+                StatusFlags {
+                    rxne,
+                    txe: true,
+                    modf: false,
+                    ovr: false,
+                    bsy: false,
+                    fre,
+                    frlvl_empty: true,
+                    ftlvl_empty: true,
+                }
+            }
+            fn disable_i2s_mode(&self) {}
+        }
+        impl Instance for ScriptedSpi {}
+
+        // 1. u16 preloads 2 frames while RXNE is low, caps in-flight at 2, and polls SR once per iter.
+        let mut spi16: Spi<ScriptedSpi, u16> = Spi {
+            spi: ScriptedSpi::new(usize::MAX),
+            pclk: HertzU32::MHz(16),
+            dummy: DummyValue::AllOnes,
+            _word: PhantomData,
+        };
+        spi16.write(&[0x1111, 0x2222, 0x3333]).unwrap();
+        assert_eq!(spi16.spi.observed_dr[4].get(), 0x1111);
+        assert_eq!(spi16.spi.observed_dr[5].get(), 0x2222);
+        // Word 3 must not have been written yet while 2 frames were still in flight.
+        assert_eq!(spi16.spi.observed_dr[6].get(), 0x2222);
+        assert_eq!(spi16.spi.observed_dr[7].get(), 0x2222);
+        assert_eq!(spi16.spi.observed_dr[8].get(), 0x3333);
+        // 3 leading settle_and_drain + 6 loop iterations (1 SR read each) + 3 trailing settle_and_drain.
+        assert_eq!(spi16.spi.status_calls.get(), 12);
+
+        // 2. Self-clearing FRE on the first transfer-loop status() read must return FrameFormat.
+        let mut spi_fre: Spi<ScriptedSpi, u16> = Spi {
+            spi: ScriptedSpi::new(3),
+            pclk: HertzU32::MHz(16),
+            dummy: DummyValue::AllOnes,
+            _word: PhantomData,
+        };
+        assert_eq!(spi_fre.write(&[0x1234]), Err(Error::FrameFormat));
     }
 }
