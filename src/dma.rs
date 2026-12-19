@@ -15,9 +15,9 @@
 //! - One-shot non-blocking transfers ([`Transfer`]) require `'static` buffers implementing
 //!   [`ReadBuffer`] or [`WriteBuffer`], preserving soundness even under `core::mem::forget`.
 //! - Circular ping-pong transfers ([`CircularTransfer`]) own a `'static` double-buffer
-//!   `[[W; N]; 2]` and hand out the inactive half via [`CircularTransfer::take_half`] and
-//!   [`CircularTransfer::return_half`] so either the CPU or a second DMA channel (such as
-//!   `SPI` Flash RX feeding `I2S` TX) can refill it asynchronously.
+//!   `[[W; N]; 2]`. They lease the inactive half via [`CircularTransfer::take_half`] and
+//!   [`CircularTransfer::return_half`] so the CPU or another `DMA` channel can refill or
+//!   drain it asynchronously.
 
 pub(crate) mod buffer;
 pub(crate) mod channel;

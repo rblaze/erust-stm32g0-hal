@@ -181,9 +181,8 @@ pub type CircularParts<CH, TARGET, W, const N: usize> = (CH, TARGET, &'static mu
 pub enum OneshotTail<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize> {
     /// One-shot `DMA` is actively transmitting the remaining items of the tail half-buffer.
     Started(TxTransfer<CH, TARGET, &'static mut [[W; N]; 2], W>),
-    /// All `tail_len` items were already prefetched by circular `DMA` before the handoff (or
-    /// `tail_len == 0`); `DMA` is halted while peripheral-level enable state (such as `I2S`
-    /// `I2SE = 1`) remains intact for caller teardown.
+    /// Circular `DMA` already prefetched all `tail_len` items before the handoff (or
+    /// `tail_len == 0`). `DMA` stops while the peripheral remains enabled for caller teardown.
     AlreadyCompleted(CircularParts<CH, TARGET, W, N>),
 }
 
@@ -682,10 +681,10 @@ pub struct CircularTransfer<
     _marker: PhantomData<DIR>,
 }
 
-/// Alias for a `Memory -> Peripheral` [`CircularTransfer`] (for example, `I2S` TX).
+/// Alias for a `Memory -> Peripheral` [`CircularTransfer`].
 pub type CircularTx<CH, TARGET, W, const N: usize> = CircularTransfer<CH, TARGET, W, N, Tx>;
 
-/// Alias for a `Peripheral -> Memory` [`CircularTransfer`] (for example, `I2S` RX or `ADC`).
+/// Alias for a `Peripheral -> Memory` [`CircularTransfer`].
 pub type CircularRx<CH, TARGET, W, const N: usize> = CircularTransfer<CH, TARGET, W, N, Rx>;
 
 #[allow(unsafe_code)]
@@ -742,8 +741,9 @@ impl<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize>
 {
     /// Starts a continuous `Memory -> Peripheral` circular transfer over `buf`.
     ///
-    /// Pre-fill both halves (`buf[0]` and `buf[1]`) before calling this method so valid
-    /// samples play immediately. Fails at compile time if `N == 0` or `N > 32767`.
+    /// Initialize both halves (`buf[0]` and `buf[1]`) before calling this method because
+    /// hardware begins reading `buf[0]` immediately. Fails at compile time if `N == 0` or
+    /// `N > 32767`.
     #[allow(unsafe_code)]
     pub fn start_tx(
         mut ch: CH,
@@ -787,26 +787,25 @@ impl<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize>
     /// Transitions this active circular `TX` transfer into a bounded one-shot `TX` transfer
     /// over the first `tail_len` (`0..=N`) items of the opposite half-buffer (`tail_half`).
     ///
-    /// Executes the peripheral-to-`DMA` handoff inside [`critical_section::with`], accounting
-    /// for any items of `tail_half` already prefetched by circular `DMA` since `finished_half`
-    /// completed so playback continues without sample duplication or skipping:
+    /// Executes the peripheral-to-`DMA` handoff inside [`critical_section::with`]. Accounts
+    /// for any items of `tail_half` already prefetched since `finished_half` completed so the
+    /// stream continues without duplicating or skipping items:
     /// - If `already < tail_len`, reconfigures the channel in one-shot mode for the remaining
-    ///   `tail_len - already` items without touching `DMAMUX` or `DMA_CPARx` and returns
+    ///   `tail_len - already` items without touching `DMAMUX` or `DMA_CPARx`, and returns
     ///   [`OneshotTail::Started`].
     /// - If `already >= tail_len` (including `tail_len == 0`), halts `DMA` and returns
     ///   [`OneshotTail::AlreadyCompleted`].
     ///
-    /// In both `Ok` cases, peripheral-level enable state (such as `I2S` `I2SE = 1`) is left
-    /// intact by [`TxTarget::disable_tx_dma`], so the caller must disable the peripheral once
-    /// the tail completes (or immediately on [`OneshotTail::AlreadyCompleted`]).
+    /// In both `Ok` cases, [`TxTarget::disable_tx_dma`] disables `DMA` requests without
+    /// shutting down the peripheral itself. The caller must disable or flush the peripheral
+    /// once the tail finishes (or immediately on [`OneshotTail::AlreadyCompleted`]).
     ///
     /// # Timing Budget
     ///
-    /// The critical-section handoff must complete within one item period of the peripheral
-    /// (`1 / (2 * f_S * halfwords_per_slot)` for stereo `I2S`, e.g. `10.4 µs` at `48 kHz`
-    /// 16-bit down to `2.6 µs` at `96 kHz` 32-bit) to prevent shift-register underrun.
-    /// Quiescing the APB bridge scales with `PCLK`, so high sample rates (`96 kHz` 32-bit)
-    /// should keep `ApbPrescaler::Div1`.
+    /// For continuously clocked peripherals, the critical-section handoff must complete before
+    /// the peripheral's transmit buffer or shift register underruns (within one `DMA` item
+    /// period). Because `APB` bridge quiescing scales with `PCLK`, high-rate transfers should
+    /// keep `ApbPrescaler::Div1`.
     ///
     /// # Errors
     ///
@@ -1425,7 +1424,7 @@ mod test {
         );
         assert_eq!(state.leased(), Some(Half::First));
 
-        // Shared NVIC ISR fires for another channel while First is leased and I2S flags are 0:
+        // Shared NVIC ISR fires for another channel while First is leased and channel flags are 0:
         // must return Pending, not Overrun.
         assert_eq!(
             state.on_take(flags(false, false, false), true),
@@ -1712,7 +1711,7 @@ mod test {
             idle_waits: &i2s_idle,
         };
 
-        // Step 2: Initial full double-buffer read from SPI Flash into &'static mut [[i16; 4]; 2].
+        // Initial full double-buffer byte-oriented RX fill into &'static mut [[i16; 4]; 2].
         let mut spi_rx = Transfer::start_rx(
             MockChannel::default(),
             spi_target,
@@ -1740,7 +1739,7 @@ mod test {
         assert_eq!(buf[0], [1, 2, 3, 4]);
         assert_eq!(buf[1], [5, 6, 7, 8]);
 
-        // Step 3: Start circular I2S TX over the pre-filled double buffer.
+        // Start circular 16-bit TX over the pre-filled double buffer.
         let i2s_cfg = Config::new()
             .priority(Priority::High)
             .half_transfer_interrupt(true)
@@ -1751,7 +1750,7 @@ mod test {
         assert!(i2s_enabled.get());
         assert!(i2s_tx.is_running());
 
-        // Step 4a: First half finishes (HTIF) -> refill Half::First with a full 8-byte SPI RX.
+        // First half finishes (HTIF) -> refill Half::First via a full 8-byte RX transfer.
         i2s_tx.inner_mut().ch.htif = true;
         let half0 = i2s_tx.take_half().unwrap().expect("First half ready");
         assert_eq!(half0.half(), Half::First);
@@ -1780,7 +1779,7 @@ mod test {
         i2s_tx.return_half(byte_buf.into_inner()).unwrap();
         assert!(!i2s_tx.has_leased_half());
 
-        // Step 4b: Second half finishes (TCIF) -> EOF with only 2 samples (4 bytes) left!
+        // Second half finishes (TCIF) -> partial tail with only 2 items (4 bytes) left.
         i2s_tx.inner_mut().ch.tcif = true;
         let half1 = i2s_tx.take_half().unwrap().expect("Second half ready");
         assert_eq!(half1.half(), Half::Second);
@@ -1812,7 +1811,7 @@ mod test {
         assert_eq!(buf[0], [0x1234, i16::MIN, i16::MAX, -2]);
         assert_eq!(&buf[1][..2], &[0x0011, 0x0022]);
 
-        // Send remaining 2 samples from Second half (offset 4..6) via one-shot TX and recover buf!
+        // Send remaining 2 items from Second half (offset 4..6) via one-shot TX and recover buf.
         let mut i2s_tail = Transfer::start_tx_range(
             i2s_ch,
             i2s_target,
