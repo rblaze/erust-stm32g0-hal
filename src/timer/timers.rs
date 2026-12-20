@@ -1,9 +1,9 @@
 use core::marker::PhantomData;
 
-use crate::gpio::Alternate;
 use crate::gpio::gpioa::*;
 use crate::gpio::gpiob::*;
 use crate::gpio::gpioc::*;
+use crate::gpio::{AltFunction, Pull, Speed};
 use crate::pac::{TIM2, TIM3, TIM6, TIM7};
 use crate::rcc::{Rcc, ResetEnable};
 
@@ -49,10 +49,52 @@ pub enum GpTimEvent {
     Trigger,
 }
 
-/// PWM timer
+/// Pre-split owned PWM channels returned by [`Timer::pwm`].
 #[derive(Debug)]
-pub struct Pwm<TIM> {
-    timer: TIM,
+pub struct PwmChannels<TIM> {
+    pub ch1: PwmChannel<TIM, Channel1>,
+    pub ch2: PwmChannel<TIM, Channel2>,
+    pub ch3: PwmChannel<TIM, Channel3>,
+    pub ch4: PwmChannel<TIM, Channel4>,
+}
+
+/// Unbound PWM channel handle owning channel `CH` of timer `TIM`.
+#[derive(Debug)]
+pub struct PwmChannel<TIM, CH> {
+    max_duty: u16,
+    _tim: PhantomData<TIM>,
+    _ch: PhantomData<CH>,
+}
+
+impl<TIM, CH> PwmChannel<TIM, CH> {
+    const fn new(max_duty: u16) -> Self {
+        Self {
+            max_duty,
+            _tim: PhantomData,
+            _ch: PhantomData,
+        }
+    }
+}
+
+/// Computes `ARR` from `max_duty` so `CCR = max_duty = ARR + 1` reaches 100% duty cycle
+/// in PWM Mode 1 without setting `ARR = 0` (which blocks the counter per RM0444 §22.4.15).
+///
+/// # Panics
+///
+/// Panics if `max_duty < 2`.
+#[must_use]
+const fn pwm_arr_from_max_duty(max_duty: u16) -> u16 {
+    assert!(
+        max_duty >= 2,
+        "PWM max_duty must be >= 2 so ARR = max_duty - 1 >= 1"
+    );
+    max_duty - 1
+}
+
+/// Clamps `duty` to `0..=max_duty`.
+#[must_use]
+const fn clamp_duty(duty: u16, max_duty: u16) -> u16 {
+    if duty > max_duty { max_duty } else { duty }
 }
 
 macro_rules! common_timer {
@@ -207,37 +249,35 @@ macro_rules! general_purpose_timer {
         }
 
         impl Timer<$TIM> {
-            pub fn pwm(self, prescaler: u16, limit: $REG, rcc: &mut Rcc) -> Pwm<$TIM> {
+            /// Configures the timer for 4-channel edge-aligned PWM and returns pre-split owned channels.
+            ///
+            /// Programs `ARR = max_duty - 1` with `ARPE = 1` so `CCR = max_duty = ARR + 1`
+            /// reaches 100% duty cycle in PWM Mode 1 while keeping `ARR >= 1` (RM0444 §22.4.15).
+            ///
+            /// # Panics
+            ///
+            /// Panics if `max_duty < 2`.
+            pub fn pwm(self, prescaler: u16, max_duty: u16, rcc: &mut Rcc) -> PwmChannels<$TIM> {
+                let arr = pwm_arr_from_max_duty(max_duty);
+
                 $TIM::enable(rcc);
                 $TIM::reset(rcc);
 
                 self.timer.psc().write(|w| w.psc().set(prescaler));
                 self.timer.cr1().modify(|_, w| w.arpe().enabled());
-                self.timer.arr().write(|w| w.arr().set(limit));
+                self.timer.arr().write(|w| w.arr().set(arr.into()));
 
-                // Generate update event to copy ARR to shadow register
+                // Load PSC and ARR into shadow registers before starting the counter.
                 self.timer.egr().write(|w| w.ug().update());
-                while self.timer.sr().read().uif().bit_is_clear() {}
                 self.timer.sr().write(|w| w.uif().clear());
 
-                // Enable timer
-                self.timer.cr1().modify(|_, w| w.cen().set_bit());
+                self.timer.cr1().modify(|_, w| w.cen().enabled());
 
-                Pwm { timer: self.timer }
-            }
-        }
-
-        impl Pwm<$TIM> {
-            pub fn bind_pin<PIN>(&self, pin: PIN) -> PwmPin<'_, $TIM, PIN::Channel>
-            where
-                PIN: TimerPin<$TIM>,
-            {
-                // Set channel mode to PWM1
-                pin.set_pwm_mode(&self.timer);
-
-                PwmPin {
-                    timer: &self.timer,
-                    channel: PhantomData,
+                PwmChannels {
+                    ch1: PwmChannel::new(max_duty),
+                    ch2: PwmChannel::new(max_duty),
+                    ch3: PwmChannel::new(max_duty),
+                    ch4: PwmChannel::new(max_duty),
                 }
             }
         }
@@ -262,87 +302,212 @@ pub struct Channel3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel4;
 
-pub trait TimerPin<TIM> {
-    type Channel;
-    fn set_pwm_mode(&self, tim: &TIM);
+mod sealed {
+    pub trait TimerPin<TIM, CH> {
+        fn setup(&mut self);
+    }
 }
 
-pub struct PwmPin<'a, TIM, CH> {
-    timer: &'a TIM,
-    channel: PhantomData<CH>,
+/// Sealed marker trait for `GPIO` pins capable of outputting PWM on `(TIM, CH)`.
+pub trait TimerPin<TIM, CH>: sealed::TimerPin<TIM, CH> {}
+
+/// Owned PWM output bound to timer `TIM`, channel `CH`, and pin `PIN`.
+#[derive(Debug)]
+pub struct PwmPin<TIM, CH, PIN> {
+    max_duty: u16,
+    _pin: PIN,
+    _tim: PhantomData<TIM>,
+    _ch: PhantomData<CH>,
 }
 
-impl<TIM, CH> embedded_hal::pwm::ErrorType for PwmPin<'_, TIM, CH> {
+impl<TIM, CH, PIN> embedded_hal::pwm::ErrorType for PwmPin<TIM, CH, PIN> {
     type Error = !;
 }
 
 macro_rules! pwm {
-    ($TIM:ident, [$($CH:ident => $CCR:ident, $ENBIT:ident, $CCMR:ident, $MODE:ident, $POLBIT:ident,
-        [$(($PIN:ident,$AF:literal),)+],)+]) => {
+    ($TIM:ident, [$($CH:ident => $CCR:ident, $ENBIT:ident, $CCMR:ident, $CCS:ident, $MODE:ident, $PE:ident,
+        [$(($PIN:ident, $AF:ident),)+],)+]) => {
         $(
-            // Implement SetDutyCycle for each channel of this timer.
-            impl embedded_hal::pwm::SetDutyCycle for PwmPin<'_, $TIM, $CH> {
+            impl PwmChannel<$TIM, $CH> {
+                /// Configures channel `CH` in PWM Mode 1 with `CCR = 0`, switches `pin` to its
+                /// timer alternate function, and enables the channel output.
+                pub fn bind_pin<PIN>(self, mut pin: PIN) -> PwmPin<$TIM, $CH, PIN>
+                where
+                    PIN: TimerPin<$TIM, $CH>,
+                {
+                    // SAFETY: `Timer::pwm` consumed `$TIM`, this handle uniquely owns `$CH`,
+                    // and shared `CCER`/`CCMRx` updates execute inside a critical section.
+                    #[allow(unsafe_code)]
+                    let tim = unsafe { &(*$TIM::ptr()) };
+
+                    critical_section::with(|_| {
+                        tim.ccer().modify(|_, w| w.$ENBIT().disabled());
+                        tim.$CCMR().modify(|_, w| {
+                            w.$CCS().output().$MODE().pwm_mode1().$PE().enabled()
+                        });
+                    });
+
+                    // Preload CCR = 0 before switching the pin AF to avoid an initial output pulse.
+                    tim.$CCR().write(|w| w.ccr().set(0u16.into()));
+                    pin.setup();
+
+                    critical_section::with(|_| {
+                        tim.ccer().modify(|_, w| w.$ENBIT().enabled());
+                    });
+
+                    PwmPin {
+                        max_duty: self.max_duty,
+                        _pin: pin,
+                        _tim: PhantomData,
+                        _ch: PhantomData,
+                    }
+                }
+            }
+
+            impl<PIN> PwmPin<$TIM, $CH, PIN> {
+                /// Enables the channel output (`CCxE = 1`).
+                pub fn enable(&mut self) {
+                    // SAFETY: This handle uniquely owns `$CH`, and `CCER` updates are serialized.
+                    #[allow(unsafe_code)]
+                    let tim = unsafe { &(*$TIM::ptr()) };
+                    critical_section::with(|_| {
+                        tim.ccer().modify(|_, w| w.$ENBIT().enabled());
+                    });
+                }
+
+                /// Disables the channel output (`CCxE = 0`).
+                pub fn disable(&mut self) {
+                    // SAFETY: This handle uniquely owns `$CH`, and `CCER` updates are serialized.
+                    #[allow(unsafe_code)]
+                    let tim = unsafe { &(*$TIM::ptr()) };
+                    critical_section::with(|_| {
+                        tim.ccer().modify(|_, w| w.$ENBIT().disabled());
+                    });
+                }
+            }
+
+            impl<PIN> embedded_hal::pwm::SetDutyCycle for PwmPin<$TIM, $CH, PIN> {
                 fn max_duty_cycle(&self) -> u16 {
-                    self.timer.arr().read().arr().bits() as u16
+                    self.max_duty
                 }
 
                 fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
-                    self.timer.$CCR().write(|w| w.ccr().set(duty.into()));
+                    let clamped = clamp_duty(duty, self.max_duty);
+                    // SAFETY: `CCRx` belongs exclusively to this channel handle.
+                    #[allow(unsafe_code)]
+                    let tim = unsafe { &(*$TIM::ptr()) };
+                    tim.$CCR().write(|w| w.ccr().set(clamped.into()));
 
                     Ok(())
                 }
             }
 
-            // Implement TimerPin for each pin of each channel.
             $(
-                impl TimerPin<$TIM> for $PIN<Alternate<$AF>> {
-                    type Channel = $CH;
-
-                    fn set_pwm_mode(&self, tim: &$TIM) {
-                        // Disable channel
-                        tim.ccer().modify(|_, w| w.$ENBIT().clear_bit());
-                        // Set PWM mode and enable preload
-                        tim.$CCMR().modify(|_, w| w.$MODE().pwm_mode1().$POLBIT().set_bit());
-                        // Enable channel
-                        tim.ccer().modify(|_, w| w.$ENBIT().set_bit());
+                impl<MODE> sealed::TimerPin<$TIM, $CH> for $PIN<MODE> {
+                    fn setup(&mut self) {
+                        self.setup_push_pull_af(
+                            AltFunction::$AF,
+                            Speed::VeryHighSpeed,
+                            Pull::Floating,
+                        );
                     }
                 }
+
+                impl<MODE> TimerPin<$TIM, $CH> for $PIN<MODE> {}
             )+
         )+
     };
 }
 
 pwm!(TIM2, [
-        Channel1 => ccr1, cc1e, ccmr1_output, oc1m, oc1pe, [(PA0, 2), (PA5, 2), (PA15, 2), (PC4, 2),],
-        Channel2 => ccr2, cc2e, ccmr1_output, oc2m, oc2pe, [(PA1, 2), (PB3, 2), (PC5, 2),],
-        Channel3 => ccr3, cc3e, ccmr2_output, oc3m, oc3pe, [(PA2, 2), (PB10, 2), (PC6, 2),],
-        Channel4 => ccr4, cc4e, ccmr2_output, oc4m, oc4pe, [(PA3, 2), (PB11, 2), (PC7, 2),],
+        Channel1 => ccr1, cc1e, ccmr1_output, cc1s, oc1m, oc1pe, [(PA0, AF2), (PA5, AF2), (PA15, AF2), (PC4, AF2),],
+        Channel2 => ccr2, cc2e, ccmr1_output, cc2s, oc2m, oc2pe, [(PA1, AF2), (PB3, AF2), (PC5, AF2),],
+        Channel3 => ccr3, cc3e, ccmr2_output, cc3s, oc3m, oc3pe, [(PA2, AF2), (PB10, AF2), (PC6, AF2),],
+        Channel4 => ccr4, cc4e, ccmr2_output, cc4s, oc4m, oc4pe, [(PA3, AF2), (PB11, AF2), (PC7, AF2),],
     ]
 );
 
 #[cfg(feature = "stm32g071")]
 pwm!(TIM3, [
-        Channel1 => ccr1, cc1e, ccmr1_output, oc1m, oc1pe, [(PA6, 1), (PB4, 1), (PC6, 1),],
-        Channel2 => ccr2, cc2e, ccmr1_output, oc2m, oc2pe, [(PA7, 1), (PB5, 1), (PC7, 1),],
-        Channel3 => ccr3, cc3e, ccmr2_output, oc3m, oc3pe, [(PB0, 1), (PC8, 1),],
-        Channel4 => ccr4, cc4e, ccmr2_output, oc4m, oc4pe, [(PB1, 1), (PC9, 1),],
+        Channel1 => ccr1, cc1e, ccmr1_output, cc1s, oc1m, oc1pe, [(PA6, AF1), (PB4, AF1), (PC6, AF1),],
+        Channel2 => ccr2, cc2e, ccmr1_output, cc2s, oc2m, oc2pe, [(PA7, AF1), (PB5, AF1), (PC7, AF1),],
+        Channel3 => ccr3, cc3e, ccmr2_output, cc3s, oc3m, oc3pe, [(PB0, AF1), (PC8, AF1),],
+        Channel4 => ccr4, cc4e, ccmr2_output, cc4s, oc4m, oc4pe, [(PB1, AF1), (PC9, AF1),],
     ]
 );
 
 #[cfg(feature = "stm32g0b1")]
 pwm!(TIM3, [
-        Channel1 => ccr1, cc1e, ccmr1_output, oc1m, oc1pe, [(PA6, 1), (PB4, 1), (PC6, 1), (PE3, 1),],
-        Channel2 => ccr2, cc2e, ccmr1_output, oc2m, oc2pe, [(PA7, 1), (PB5, 1), (PC7, 1), (PE4, 1),],
-        Channel3 => ccr3, cc3e, ccmr2_output, oc3m, oc3pe, [(PB0, 1), (PC8, 1), (PE5, 1),],
-        Channel4 => ccr4, cc4e, ccmr2_output, oc4m, oc4pe, [(PB1, 1), (PC9, 1), (PE6, 1),],
+        Channel1 => ccr1, cc1e, ccmr1_output, cc1s, oc1m, oc1pe, [(PA6, AF1), (PB4, AF1), (PC6, AF1), (PE3, AF1),],
+        Channel2 => ccr2, cc2e, ccmr1_output, cc2s, oc2m, oc2pe, [(PA7, AF1), (PB5, AF1), (PC7, AF1), (PE4, AF1),],
+        Channel3 => ccr3, cc3e, ccmr2_output, cc3s, oc3m, oc3pe, [(PB0, AF1), (PC8, AF1), (PE5, AF1),],
+        Channel4 => ccr4, cc4e, ccmr2_output, cc4s, oc4m, oc4pe, [(PB1, AF1), (PC9, AF1), (PE6, AF1),],
     ]
 );
 
 #[cfg(feature = "stm32g0b1")]
 pwm!(TIM4, [
-        Channel1 => ccr1, cc1e, ccmr1_output, oc1m, oc1pe, [(PB6, 9), (PD12, 2),],
-        Channel2 => ccr2, cc2e, ccmr1_output, oc2m, oc2pe, [(PB7, 9), (PD13, 2),],
-        Channel3 => ccr3, cc3e, ccmr2_output, oc3m, oc3pe, [(PB8, 9), (PD14, 2),],
-        Channel4 => ccr4, cc4e, ccmr2_output, oc4m, oc4pe, [(PB9, 9), (PD15, 2),],
+        Channel1 => ccr1, cc1e, ccmr1_output, cc1s, oc1m, oc1pe, [(PB6, AF9), (PD12, AF2),],
+        Channel2 => ccr2, cc2e, ccmr1_output, cc2s, oc2m, oc2pe, [(PB7, AF9), (PD13, AF2),],
+        Channel3 => ccr3, cc3e, ccmr2_output, cc3s, oc3m, oc3pe, [(PB8, AF9), (PD14, AF2),],
+        Channel4 => ccr4, cc4e, ccmr2_output, cc4s, oc4m, oc4pe, [(PB9, AF9), (PD15, AF2),],
     ]
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpio::{Alternate, Analog, Floating, Input, Output, PushPull};
+    use embedded_hal::pwm::SetDutyCycle;
+
+    #[test]
+    fn test_pwm_arr_from_max_duty_valid() {
+        assert_eq!(pwm_arr_from_max_duty(2), 1);
+        assert_eq!(pwm_arr_from_max_duty(100), 99);
+        assert_eq!(pwm_arr_from_max_duty(u16::MAX), u16::MAX - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "PWM max_duty must be >= 2")]
+    fn test_pwm_arr_from_max_duty_zero_panics() {
+        let _ = pwm_arr_from_max_duty(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "PWM max_duty must be >= 2")]
+    fn test_pwm_arr_from_max_duty_one_panics() {
+        let _ = pwm_arr_from_max_duty(1);
+    }
+
+    #[test]
+    fn test_clamp_duty() {
+        assert_eq!(clamp_duty(0, 100), 0);
+        assert_eq!(clamp_duty(42, 100), 42);
+        assert_eq!(clamp_duty(100, 100), 100);
+        assert_eq!(clamp_duty(101, 100), 100);
+        assert_eq!(clamp_duty(u16::MAX, 100), 100);
+    }
+
+    #[test]
+    fn test_pwm_pin_types_are_static_and_mode_agnostic() {
+        fn assert_timer_pin<TIM, CH, PIN: TimerPin<TIM, CH>>() {}
+        fn assert_static_pwm<T: SetDutyCycle + 'static>() {}
+
+        assert_timer_pin::<TIM2, Channel1, PA0<Analog>>();
+        assert_timer_pin::<TIM2, Channel2, PA1<Output<PushPull>>>();
+        assert_timer_pin::<TIM2, Channel3, PA2<Input<Floating>>>();
+        assert_timer_pin::<TIM2, Channel4, PA3<Alternate<2>>>();
+        assert_timer_pin::<TIM3, Channel1, PA6<Analog>>();
+        assert_timer_pin::<TIM3, Channel4, PC9<Output<PushPull>>>();
+        assert_static_pwm::<PwmPin<TIM2, Channel1, PA0<Analog>>>();
+        assert_static_pwm::<PwmPin<TIM3, Channel1, PA6<Analog>>>();
+
+        #[cfg(feature = "stm32g0b1")]
+        {
+            assert_timer_pin::<TIM3, Channel1, PE3<Analog>>();
+            assert_timer_pin::<TIM4, Channel1, PB6<Analog>>();
+            assert_timer_pin::<TIM4, Channel4, PD15<Output<PushPull>>>();
+            assert_static_pwm::<PwmPin<TIM4, Channel1, PB6<Analog>>>();
+        }
+    }
+}
