@@ -4,7 +4,7 @@ use crate::pac::{LPTIM1, LPTIM2};
 /// LPTIM kernel clock selector.
 pub use crate::pac::rcc::ccipr::LPTIM1SEL as LptimClock;
 
-pub trait LptimClockExt {
+pub(crate) trait LptimClockExt {
     fn set_clock(clock: LptimClock, rcc: &mut Rcc);
 }
 
