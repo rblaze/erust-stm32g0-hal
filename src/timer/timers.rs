@@ -23,13 +23,13 @@ pub trait TimerExt {
 /// Wrapper for timer peripheral.
 #[derive(Debug)]
 pub struct Timer<TIM> {
-    timer: TIM,
+    pub(super) timer: TIM,
 }
 
 /// Counting timer
 #[derive(Debug)]
 pub struct Counter<TIM> {
-    timer: TIM,
+    pub(super) timer: TIM,
 }
 
 /// Interrupt and status events exposed by basic timers (`TIM6`, `TIM7`).
@@ -61,13 +61,13 @@ pub struct PwmChannels<TIM> {
 /// Unbound PWM channel handle owning channel `CH` of timer `TIM`.
 #[derive(Debug)]
 pub struct PwmChannel<TIM, CH> {
-    max_duty: u16,
+    pub(super) max_duty: u16,
     _tim: PhantomData<TIM>,
     _ch: PhantomData<CH>,
 }
 
 impl<TIM, CH> PwmChannel<TIM, CH> {
-    const fn new(max_duty: u16) -> Self {
+    pub(super) const fn new(max_duty: u16) -> Self {
         Self {
             max_duty,
             _tim: PhantomData,
@@ -83,7 +83,7 @@ impl<TIM, CH> PwmChannel<TIM, CH> {
 ///
 /// Panics if `max_duty < 2`.
 #[must_use]
-const fn pwm_arr_from_max_duty(max_duty: u16) -> u16 {
+pub(super) const fn pwm_arr_from_max_duty(max_duty: u16) -> u16 {
     assert!(
         max_duty >= 2,
         "PWM max_duty must be >= 2 so ARR = max_duty - 1 >= 1"
@@ -93,7 +93,7 @@ const fn pwm_arr_from_max_duty(max_duty: u16) -> u16 {
 
 /// Clamps `duty` to `0..=max_duty`.
 #[must_use]
-const fn clamp_duty(duty: u16, max_duty: u16) -> u16 {
+pub(super) const fn clamp_duty(duty: u16, max_duty: u16) -> u16 {
     if duty > max_duty { max_duty } else { duty }
 }
 
@@ -302,7 +302,7 @@ pub struct Channel3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel4;
 
-mod sealed {
+pub(super) mod sealed {
     pub trait TimerPin<TIM, CH> {
         fn setup(&mut self);
     }
@@ -314,10 +314,21 @@ pub trait TimerPin<TIM, CH>: sealed::TimerPin<TIM, CH> {}
 /// Owned PWM output bound to timer `TIM`, channel `CH`, and pin `PIN`.
 #[derive(Debug)]
 pub struct PwmPin<TIM, CH, PIN> {
-    max_duty: u16,
+    pub(super) max_duty: u16,
     _pin: PIN,
     _tim: PhantomData<TIM>,
     _ch: PhantomData<CH>,
+}
+
+impl<TIM, CH, PIN> PwmPin<TIM, CH, PIN> {
+    pub(super) const fn new(max_duty: u16, pin: PIN) -> Self {
+        Self {
+            max_duty,
+            _pin: pin,
+            _tim: PhantomData,
+            _ch: PhantomData,
+        }
+    }
 }
 
 impl<TIM, CH, PIN> embedded_hal::pwm::ErrorType for PwmPin<TIM, CH, PIN> {
@@ -347,13 +358,13 @@ macro_rules! pwm {
                         });
                     });
 
-                    // Preload CCR = 0 before switching the pin AF to avoid an initial output pulse.
+                    // Preload CCR = 0 and enable CCxE before switching the pin AF to avoid
+                    // both an initial output pulse and a floating Hi-Z window.
                     tim.$CCR().write(|w| w.ccr().set(0u16.into()));
-                    pin.setup();
-
                     critical_section::with(|_| {
                         tim.ccer().modify(|_, w| w.$ENBIT().enabled());
                     });
+                    pin.setup();
 
                     PwmPin {
                         max_duty: self.max_duty,

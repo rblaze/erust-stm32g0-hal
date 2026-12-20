@@ -2,6 +2,7 @@ pub mod config;
 pub mod i2s;
 pub mod lptim;
 mod reset_enable;
+pub mod tim1;
 
 use self::config::{ApbPrescaler, Config, PllConfig, Prescaler, SysclkSource};
 use crate::pac::rcc::pllcfgr::PLLSRC;
@@ -107,6 +108,7 @@ impl RccExt for RCC {
             tim_pclk: clocks.tim_pclk,
             pllp_clk: clocks.pllp_clk,
             pllq_clk: clocks.pllq_clk,
+            tim1_pllq_valid: clocks.tim1_pllq_valid,
             i2s_ckin: None,
         }
     }
@@ -127,6 +129,7 @@ struct ResolvedClocks {
     tim_pclk: HertzU32,
     pllp_clk: Option<HertzU32>,
     pllq_clk: Option<HertzU32>,
+    tim1_pllq_valid: bool,
 }
 
 const fn hsisys_divider(prescaler: Prescaler) -> u32 {
@@ -172,6 +175,20 @@ fn resolve_clocks(config: &Config) -> ResolvedClocks {
     };
     let pllp_clk = config.pll.as_ref().and_then(PllConfig::p_freq);
     let pllq_clk = config.pll.as_ref().and_then(PllConfig::q_freq);
+    // RM0444 §5.2.13: TIM1/TIM15 may select PLLQCLK only when PCLK derives from PLLRCLK
+    // and PLLQCLK is an integer multiple >= 2 of PCLK. Check exact divider ratios to avoid
+    // losing divisibility on truncated HertzU32 values (e.g., 57_333_333 / 28_666_666).
+    let tim1_pllq_valid = match (config.sysclk_source, config.pll.as_ref()) {
+        (SysclkSource::Pllr, Some(pll)) => match (pll.r, pll.q) {
+            (Some(r), Some(q)) => {
+                let r_apb = u32::from(r) * apb_div;
+                let q_u32 = u32::from(q);
+                r_apb.is_multiple_of(q_u32) && (r_apb / q_u32) >= 2
+            }
+            _ => false,
+        },
+        _ => false,
+    };
 
     ResolvedClocks {
         sysclk,
@@ -179,6 +196,7 @@ fn resolve_clocks(config: &Config) -> ResolvedClocks {
         tim_pclk,
         pllp_clk,
         pllq_clk,
+        tim1_pllq_valid,
     }
 }
 
@@ -241,6 +259,7 @@ pub struct Rcc {
     tim_pclk: HertzU32,
     pllp_clk: Option<HertzU32>,
     pllq_clk: Option<HertzU32>,
+    tim1_pllq_valid: bool,
     i2s_ckin: Option<HertzU32>,
 }
 
@@ -296,6 +315,13 @@ impl Rcc {
         self.pllq_clk
     }
 
+    /// Reports whether `PLLQCLK` satisfies RM0444 §5.2.13 constraints for `TIM1`
+    /// (`PCLK` derived from `PLLRCLK`, and `PLLQCLK / PCLK` an integer `>= 2`).
+    #[must_use]
+    pub(crate) fn tim1_pllq_valid(&self) -> bool {
+        self.tim1_pllq_valid
+    }
+
     /// Configures `pin` (`PA12` or `PC9`) as the external `I2S_CKIN` clock input at `freq`.
     ///
     /// Consumes `pin` so the alternate-function assignment remains valid while [`i2s::I2sClock::Ckin`]
@@ -331,6 +357,7 @@ impl Rcc {
             tim_pclk: pclk,
             pllp_clk: None,
             pllq_clk: None,
+            tim1_pllq_valid: false,
             i2s_ckin: None,
         }
     }
@@ -616,5 +643,41 @@ mod test {
         rcc.enable_i2s_ckin(MockCkinPin, HertzU32::from_raw(12_288_000));
         assert_eq!(rcc.i2s_ckin(), Some(HertzU32::from_raw(12_288_000)));
         rcc.enable_i2s_ckin(MockCkinPin, HertzU32::from_raw(11_289_600));
+    }
+
+    #[test]
+    fn test_tim1_pllq_valid_matrix() {
+        // Non-PLLR PCLK with PLLQ enabled is forbidden.
+        let hsi_cfg = Config::sysclk_hsi(Prescaler::Div1).with_pll(PllConfig::new(1, 16).with_q(2));
+        assert!(!resolve_clocks(&hsi_cfg).tim1_pllq_valid);
+
+        // 1x ratio (64 MHz / 64 MHz) is forbidden.
+        let ratio_1x = Config::sysclk_pll(PllConfig::new(1, 8).with_r(2).with_q(2));
+        assert!(!resolve_clocks(&ratio_1x).tim1_pllq_valid);
+
+        // Sub-PCLK ratio (48 MHz / 64 MHz = 0.75x) is forbidden.
+        let ratio_0_75x = Config::sysclk_pll(PllConfig::new(3, 36).with_r(3).with_q(4));
+        assert!(!resolve_clocks(&ratio_0_75x).tim1_pllq_valid);
+
+        // Non-integer ratio (64 MHz / 48 MHz = 4/3x) is forbidden.
+        let ratio_4_3x = Config::sysclk_pll(PllConfig::new(1, 12).with_r(4).with_q(3));
+        assert!(!resolve_clocks(&ratio_4_3x).tim1_pllq_valid);
+
+        // Exact 2x ratio via R/Q (128 MHz / 64 MHz) is allowed.
+        let ratio_2x_rq = Config::sysclk_pll(PllConfig::new(1, 16).with_r(4).with_q(2));
+        assert!(resolve_clocks(&ratio_2x_rq).tim1_pllq_valid);
+
+        // Exact 2x ratio via APB prescaler (64 MHz / 32 MHz) is allowed.
+        let ratio_2x_apb = Config::sysclk_pll(PllConfig::new(1, 8).with_r(2).with_q(2))
+            .apb_prescaler(ApbPrescaler::Div2);
+        assert!(resolve_clocks(&ratio_2x_apb).tim1_pllq_valid);
+
+        // Odd-Hz VCO (172 MHz): exact ratio is 2x even though truncated Hz differ by 1.
+        let odd_vco = Config::sysclk_pll(PllConfig::new(4, 43).with_r(3).with_q(3))
+            .apb_prescaler(ApbPrescaler::Div2);
+        let odd_clocks = resolve_clocks(&odd_vco);
+        assert_eq!(odd_clocks.pllq_clk, Some(HertzU32::from_raw(57_333_333)));
+        assert_eq!(odd_clocks.pclk, HertzU32::from_raw(28_666_666));
+        assert!(odd_clocks.tim1_pllq_valid);
     }
 }
