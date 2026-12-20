@@ -76,20 +76,20 @@ pub struct Alternate<const N: u8, OTYPE = PushPull> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)]
 pub(crate) enum AltFunction {
-    AF0 = 0,
-    AF1 = 1,
-    AF2 = 2,
-    AF3 = 3,
-    AF4 = 4,
-    AF5 = 5,
-    AF6 = 6,
-    AF7 = 7,
+    AF0,
+    AF1,
+    AF2,
+    AF3,
+    AF4,
+    AF5,
+    AF6,
+    AF7,
     #[cfg(feature = "stm32g0b1")]
-    AF8 = 8,
+    AF8,
     #[cfg(feature = "stm32g0b1")]
-    AF9 = 9,
+    AF9,
     #[cfg(feature = "stm32g0b1")]
-    AF10 = 10,
+    AF10,
 }
 
 impl From<AltFunction> for ALTERNATE_FUNCTION {
