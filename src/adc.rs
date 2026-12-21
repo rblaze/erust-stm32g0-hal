@@ -3,6 +3,7 @@ use crate::gpio::gpioa::{PA0, PA1, PA2, PA3, PA4, PA5, PA6, PA7};
 use crate::gpio::gpiob::{PB0, PB1, PB2, PB10, PB11, PB12};
 use crate::gpio::gpioc::{PC4, PC5};
 use crate::pac::ADC;
+use crate::pac::adc::RegisterBlock;
 use crate::rcc::{Rcc, ResetEnable};
 
 use fugit::HertzU32;
@@ -32,8 +33,11 @@ const MIN_ADC_PCLK_HZ: u32 = 280_000;
 
 /// Extension trait for constraining and initializing the `ADC` peripheral.
 pub trait AdcExt {
-    /// Enables and resets `ADC`, powers up its internal voltage regulator, and configures
-    /// 12-bit single-channel conversions clocked at `PCLK / 2`.
+    /// Enables and resets `ADC` and configures 12-bit single-channel conversions clocked at
+    /// `PCLK / 2`.
+    ///
+    /// Leaves the internal voltage regulator off until [`Adc::calibrate`] or a conversion runs,
+    /// and disables it automatically afterward to avoid quiescent current in `Stop` modes.
     ///
     /// External channels default to [`SampleTime::Cycles39_5`] on `SMP1`, while internal
     /// `VREFINT` (`Ch13`) is pinned to [`SampleTime::Cycles160_5`] on `SMP2` so `read_vref`
@@ -44,6 +48,22 @@ pub trait AdcExt {
     /// Panics if `rcc.pclk()` is below `280 kHz`, which would clock `ADC` below its
     /// `140 kHz` minimum operating frequency under `CKMODE = PclkDiv2`.
     fn constrain(self, rcc: &mut Rcc) -> Adc;
+}
+
+fn enable_regulator_reg(adc: &RegisterBlock) -> bool {
+    if adc.cr().read().advregen().is_disabled() {
+        adc.cr().modify(|_, w| w.advregen().enabled());
+        return true;
+    }
+    false
+}
+
+fn disable_regulator_reg(adc: &RegisterBlock) {
+    // `ADC_CR::ONE_TO_MODIFY_FIELDS_BITMAP` masks ADEN/ADDIS/ADSTART/ADSTP/ADCAL during
+    // modify(), so clearing ADVREGEN cannot trigger command bits.
+    adc.cr().modify(|_, w| w.advregen().disabled());
+    // Read back CR so the APB write finishes before deep sleep stops the bus clock.
+    let _ = adc.cr().read();
 }
 
 fn assert_valid_adc_pclk(pclk: HertzU32) {
@@ -68,11 +88,6 @@ impl AdcExt for ADC {
         let sysclk = rcc.sysclk();
         ADC::enable(rcc);
         ADC::reset(rcc);
-
-        // RM0444 §15.3.2: enable the internal voltage regulator and wait t_ADCVREG_STUP
-        // before launching calibration or enabling the ADC.
-        self.cr().modify(|_, w| w.advregen().enabled());
-        crate::rcc::delay_us(T_ADCVREG_STUP_US, sysclk);
 
         // Leave CFGR1.CHSELRMOD at its reset value (0 = BitPerInput) so all 19 channels
         // (Ch0..Ch18) remain addressable via CHSELR0.
@@ -103,9 +118,12 @@ impl Adc {
 
     /// Runs hardware offset self-calibration and applies the RM0444 Rev 6 §15.3.3 factor fix.
     ///
-    /// Also invalidates any cached `VREF+` measurement so subsequent [`Adc::read_voltage`]
-    /// calls re-sample `VREFINT` with the updated calibration factor.
+    /// The resulting `CALFACT` value is retained when the internal regulator powers down and
+    /// across `Stop 0`/`Stop 1` modes (RM0444 §15.3.3). Also invalidates any cached `VREF+`
+    /// measurement so subsequent [`Adc::read_voltage`] calls re-sample `VREFINT` with the
+    /// updated calibration factor.
     pub fn calibrate(&mut self) {
+        self.ensure_regulator_on();
         self.adc.isr().write(|w| w.eocal().clear());
         self.adc.cr().modify(|_, w| w.adcal().start_calibration());
         while self.adc.cr().read().adcal().is_calibrating() {}
@@ -128,7 +146,16 @@ impl Adc {
         self.vref_cache = None;
     }
 
+    fn ensure_regulator_on(&mut self) {
+        // RM0444 §15.3.2: enable the internal voltage regulator and wait t_ADCVREG_STUP
+        // before launching calibration or enabling the ADC.
+        if enable_regulator_reg(&self.adc) {
+            crate::rcc::delay_us(T_ADCVREG_STUP_US, self.sysclk);
+        }
+    }
+
     fn power_on(&mut self) {
+        self.ensure_regulator_on();
         // RM0444 §15.3.4: clear ADRDY by writing 1 before setting ADEN.
         self.adc.isr().write(|w| w.adrdy().clear());
         self.adc.cr().modify(|_, w| w.aden().enabled());
@@ -138,6 +165,9 @@ impl Adc {
     fn power_off(&mut self) {
         self.adc.cr().modify(|_, w| w.addis().disable());
         while self.adc.cr().read().aden().is_enabled() {}
+        // RM0444 §15.3.2 & §15.3.3: disable ADVREGEN once ADEN = 0 to avoid regulator quiescent
+        // current in Stop modes. Hardware retains CALFACT while ADVREGEN = 0.
+        disable_regulator_reg(&self.adc);
     }
 
     /// Performs a single blocking 12-bit conversion on `pin` and returns the raw count (`0..=4095`).
@@ -278,7 +308,30 @@ impl AdcPin for VRef {}
 
 #[cfg(test)]
 mod test {
+    use core::mem::MaybeUninit;
+
     use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_adc_regulator_register_helpers() {
+        const ADVREGEN: u32 = 1 << 28;
+        const ADEN: u32 = 1 << 0;
+        let regs = unsafe { MaybeUninit::<RegisterBlock>::zeroed().assume_init() };
+
+        assert!(enable_regulator_reg(&regs));
+        assert_eq!(regs.cr().read().bits(), ADVREGEN);
+        // Second call sees ADVREGEN already enabled and skips startup delay.
+        assert!(!enable_regulator_reg(&regs));
+
+        disable_regulator_reg(&regs);
+        assert_eq!(regs.cr().read().bits(), 0);
+
+        // Verify ONE_TO_MODIFY_FIELDS_BITMAP masks ADEN when clearing ADVREGEN.
+        regs.cr().write(|w| unsafe { w.bits(ADVREGEN | ADEN) });
+        disable_regulator_reg(&regs);
+        assert_eq!(regs.cr().read().bits(), 0);
+    }
 
     #[test]
     fn test_calculate_vref_mv() {
