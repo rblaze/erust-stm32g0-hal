@@ -312,6 +312,10 @@ pub(super) mod sealed {
 pub trait TimerPin<TIM, CH>: sealed::TimerPin<TIM, CH> {}
 
 /// Owned PWM output bound to timer `TIM`, channel `CH`, and pin `PIN`.
+///
+/// Updates for `0` and `max_duty` bypass output-compare preload so the pin latches immediately
+/// before deep sleep stops the timer clock. Intermediate duties (`1..max_duty`) remain preloaded
+/// until the next update event.
 #[derive(Debug)]
 pub struct PwmPin<TIM, CH, PIN> {
     pub(super) max_duty: u16,
@@ -373,6 +377,34 @@ macro_rules! pwm {
                         _ch: PhantomData,
                     }
                 }
+
+                /// Writes `duty` (clamped to `0..=max_duty`) to `CCRx`, bypassing preload when
+                /// `duty` is `0` or `max_duty`.
+                ///
+                /// Returns `true` if the bypass ran so the caller can issue a `dsb()` barrier.
+                fn write_duty_reg(
+                    tim: &paste::paste! { crate::pac::[<$TIM:lower>]::RegisterBlock },
+                    duty: u16,
+                    max_duty: u16,
+                ) -> bool {
+                    let clamped = clamp_duty(duty, max_duty);
+                    // Always write CCR while OCxPE = 1 first so a stale pending preload value
+                    // cannot leak into the active shadow register when OCxPE clears
+                    // (RM0444 §22.4.16).
+                    tim.$CCR().write(|w| w.ccr().set(clamped.into()));
+                    if clamped == 0 || clamped == max_duty {
+                        // Bypass preload for full-off and full-on so the output latches before
+                        // WFI can stop the timer clock in Stop mode.
+                        critical_section::with(|_| {
+                            tim.$CCMR().modify(|_, w| w.$PE().disabled());
+                            tim.$CCR().write(|w| w.ccr().set(clamped.into()));
+                            tim.$CCMR().modify(|_, w| w.$PE().enabled());
+                        });
+                        let _ = tim.$CCR().read();
+                        return true;
+                    }
+                    false
+                }
             }
 
             impl<PIN> PwmPin<$TIM, $CH, PIN> {
@@ -403,11 +435,13 @@ macro_rules! pwm {
                 }
 
                 fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
-                    let clamped = clamp_duty(duty, self.max_duty);
-                    // SAFETY: `CCRx` belongs exclusively to this channel handle.
+                    // SAFETY: `CCRx` belongs exclusively to this channel handle, and shared
+                    // `CCMRx` preload toggles are serialized inside a critical section.
                     #[allow(unsafe_code)]
                     let tim = unsafe { &(*$TIM::ptr()) };
-                    tim.$CCR().write(|w| w.ccr().set(clamped.into()));
+                    if PwmChannel::<$TIM, $CH>::write_duty_reg(tim, duty, self.max_duty) {
+                        cortex_m::asm::dsb();
+                    }
 
                     Ok(())
                 }
@@ -467,9 +501,56 @@ pwm!(TIM4, [
 
 #[cfg(test)]
 mod tests {
+    use core::mem::MaybeUninit;
+
     use super::*;
     use crate::gpio::{Alternate, Analog, Floating, Input, Output, PushPull};
     use embedded_hal::pwm::SetDutyCycle;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_gp_pwm_write_duty_reg() {
+        // Seed PWM Mode 1 + OC1PE on CH1 and OC2PE + OC2M on CH2 to verify sibling bits survive.
+        let tim2 =
+            unsafe { MaybeUninit::<crate::pac::tim2::RegisterBlock>::zeroed().assume_init() };
+        let tim2_ccmr1_seed: u32 = (0b110 << 12) | (1 << 11) | (0b110 << 4) | (1 << 3);
+        tim2.ccmr1_output()
+            .write(|w| unsafe { w.bits(tim2_ccmr1_seed) });
+
+        assert!(!PwmChannel::<TIM2, Channel1>::write_duty_reg(
+            &tim2, 25, 100
+        ));
+        assert_eq!(tim2.ccr1().read().bits(), 25);
+        assert_eq!(tim2.ccmr1_output().read().bits(), tim2_ccmr1_seed);
+
+        assert!(PwmChannel::<TIM2, Channel1>::write_duty_reg(&tim2, 0, 100));
+        assert_eq!(tim2.ccr1().read().bits(), 0);
+        assert_eq!(tim2.ccmr1_output().read().bits(), tim2_ccmr1_seed);
+
+        assert!(PwmChannel::<TIM2, Channel1>::write_duty_reg(
+            &tim2, 150, 100
+        ));
+        assert_eq!(tim2.ccr1().read().bits(), 100);
+        assert_eq!(tim2.ccmr1_output().read().bits(), tim2_ccmr1_seed);
+
+        let tim3 =
+            unsafe { MaybeUninit::<crate::pac::tim3::RegisterBlock>::zeroed().assume_init() };
+        let tim3_ccmr1_seed: u32 = (0b110 << 12) | (1 << 11) | (0b110 << 4) | (1 << 3);
+        tim3.ccmr1_output()
+            .write(|w| unsafe { w.bits(tim3_ccmr1_seed) });
+
+        assert!(!PwmChannel::<TIM3, Channel2>::write_duty_reg(
+            &tim3, 40, 100
+        ));
+        assert_eq!(tim3.ccr2().read().bits(), 40);
+        assert_eq!(tim3.ccmr1_output().read().bits(), tim3_ccmr1_seed);
+
+        assert!(PwmChannel::<TIM3, Channel2>::write_duty_reg(
+            &tim3, 100, 100
+        ));
+        assert_eq!(tim3.ccr2().read().bits(), 100);
+        assert_eq!(tim3.ccmr1_output().read().bits(), tim3_ccmr1_seed);
+    }
 
     #[test]
     fn test_pwm_arr_from_max_duty_valid() {
