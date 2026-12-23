@@ -67,6 +67,9 @@ impl UsbExt for USB {
 }
 
 /// Constrained `USB` Full-Speed device bus.
+///
+/// Operates in single-buffered mode and rejects `EndpointType::Isochronous` with
+/// `UsbError::Unsupported` (RM0444 §37.5.5).
 #[derive(Debug)]
 pub struct Bus<USB>(Mutex<BusData<USB>>);
 

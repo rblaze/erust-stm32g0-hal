@@ -1,3 +1,5 @@
+//! Extended interrupt and event controller (`EXTI`) mask and pending-flag helpers.
+
 use paste::paste;
 
 use crate::gpio::SignalEdge;
@@ -54,6 +56,9 @@ pub enum Event {
 /// Extension trait for managing `EXTI` interrupt masks and edge pending flags.
 pub trait ExtiExt {
     /// Unmasks CPU interrupt generation for `ev` in `EXTI_IMR1` / `EXTI_IMR2`.
+    ///
+    /// For `GPIO` lines (`Event::Gpio0`..`Event::Gpio15`), also configure the pin's port
+    /// multiplexer and edge trigger using `make_interrupt_source` and `trigger_on_edge`.
     fn listen(&mut self, ev: Event);
 
     /// Masks CPU interrupt generation for `ev` and clears any latched `EXTI` pending flags.

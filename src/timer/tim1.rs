@@ -1051,6 +1051,9 @@ impl<CH> Tim1Channel<CH> {
 }
 
 /// Owned primary `TIM1` PWM output returned by [`Tim1Channel::bind_pin`].
+///
+/// `SetDutyCycle` updates remain strictly preloaded (`OCxPE = 1`) until the next `UEV`, unlike
+/// standard [`PwmPin`], which bypasses preload for `0` and `max_duty`.
 #[derive(Debug)]
 pub struct Tim1PwmPin<CH, PIN> {
     max_duty: u16,
@@ -1064,6 +1067,9 @@ impl<CH, PIN> embedded_hal::pwm::ErrorType for Tim1PwmPin<CH, PIN> {
 }
 
 /// Owned complementary `TIM1` PWM output pair returned by [`Tim1Channel::bind_complementary`].
+///
+/// `SetDutyCycle` updates remain strictly preloaded (`OCxPE = 1`) until the next `UEV`, unlike
+/// standard [`PwmPin`], which bypasses preload for `0` and `max_duty`.
 #[derive(Debug)]
 pub struct Tim1ComplementaryPin<CH, PIN, PinN> {
     max_duty: u16,

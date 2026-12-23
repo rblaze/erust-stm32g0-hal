@@ -63,12 +63,17 @@ fn read_stable_cnt(mut read_once: impl FnMut() -> u16) -> u16 {
 
 /// Extension trait for constraining an `LPTIM` peripheral.
 pub trait LptimExt {
+    /// Wraps the `LPTIM` peripheral without enabling its clock or modifying registers.
     fn constrain(self) -> LowPowerTimer<Self>
     where
         Self: Sized;
 }
 
 /// Interrupt and status events exposed by `LPTIM1` and `LPTIM2`.
+///
+/// `DirectionDown` and `DirectionUp` apply only to `LPTIM1`. `LPTIM2` lacks encoder mode, so
+/// those variants no-op in `listen`, `unlisten`, and `unpend`, and return `false` in
+/// `is_pending`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LptimEvent {
     DirectionDown,
@@ -153,6 +158,11 @@ macro_rules! low_power_timer {
         impl LowPowerTimer<$TIM> {
             /// Configures the timer clock, prescaler, and auto-reload target while disabled.
             ///
+            /// The selected [`LptimClock`] (such as `Lsi` via
+            /// [`crate::rcc::config::Config::enable_lsi`]) must already be running; otherwise
+            /// [`LptimCounter::enable`] and [`LptimCounter::set_cmp`] block indefinitely waiting
+            /// for `ARROK`/`CMPOK`.
+            ///
             /// Returns [`LptimCounter<_, Disabled>`] so callers can configure interrupts via
             /// [`LptimCounter::listen`] (`LPTIM_IER` is writable only while `ENABLE = 0`)
             /// before calling [`LptimCounter::enable`] once.
@@ -199,6 +209,8 @@ macro_rules! low_power_timer {
 
         impl LptimCounter<$TIM, Enabled> {
             /// Disables the timer kernel logic (`LPTIM_CR.ENABLE = 0`).
+            ///
+            /// Clearing `ENABLE` resets `LPTIM_CNT` to `0` in hardware (RM0444 §26.4.13).
             pub fn disable(self) -> LptimCounter<$TIM, Disabled> {
                 self.timer.cr().modify(|_, w| w.enable().disabled());
 
@@ -267,6 +279,9 @@ macro_rules! low_power_timer {
 
         impl LptimCounter<$TIM, Disabled> {
             /// Enables the timer, waits two counter clocks, and synchronizes `LPTIM_ARR`.
+            ///
+            /// Requires the configured [`LptimClock`] to be active, or this call blocks
+            /// indefinitely waiting for `ARROK`.
             pub fn enable(self) -> LptimCounter<$TIM, Enabled> {
                 self.timer.cr().modify(|_, w| w.enable().enabled());
                 crate::rcc::delay_sysclk_cycles(self.enable_delay_cycles);

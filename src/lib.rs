@@ -1,3 +1,14 @@
+//! `#![no_std]` Rust HAL for STM32G0 microcontrollers built on the `stm32g0` PAC ([`pac`]) and
+//! `embedded-hal` v1.
+//!
+//! # MCU Features
+//!
+//! Select **exactly one** mutually exclusive device feature:
+//!
+//! - `stm32g071` — targets STM32G071 devices.
+//! - `stm32g0b1` — targets STM32G0B1 devices and additionally enables `usb`, `TIM4`, `DMA2`,
+//!   `GPIOE`, and extra `I2C`, `SPI`, `USART`, `LPUART`, and `FDCAN` instances.
+
 #![no_std]
 #![deny(unsafe_code)]
 

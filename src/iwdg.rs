@@ -1,3 +1,5 @@
+//! Independent Watchdog (`IWDG`) driver clocked from `LSI`.
+
 use crate::pac::IWDG;
 
 /// Independent watchdog clock prescaler (`LSI` divider).
@@ -25,6 +27,7 @@ pub struct Iwdg {
 }
 
 impl Iwdg {
+    /// Wraps `IWDG` without starting the hardware countdown.
     #[must_use]
     pub fn new(iwdg: IWDG) -> Self {
         Self { iwdg }

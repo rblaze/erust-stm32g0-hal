@@ -1,3 +1,5 @@
+//! `I2S` kernel clock selection ([`I2sClock`]) and external `I2S_CKIN` pin marker trait.
+
 use fugit::HertzU32;
 
 use super::{HSI_FREQ, Rcc};

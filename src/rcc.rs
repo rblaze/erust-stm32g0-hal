@@ -1,3 +1,6 @@
+//! Reset and Clock Control (`RCC`) driver for system clocks, `PLL`, peripheral bus gating and
+//! resets, and peripheral kernel clock selection.
+
 pub mod config;
 pub mod i2s;
 pub mod lptim;
@@ -245,8 +248,18 @@ fn encode_pllcfgr(pll: Option<&PllConfig>) -> u32 {
 
 /// Peripheral clock enable, disable, and reset operations.
 pub trait ResetEnable {
+    /// Enables the peripheral bus clock and enforces the 2-clock-cycle synchronization readback
+    /// and `dsb()` delay (RM0444 §5.2.17).
     fn enable(rcc: &mut Rcc);
+
+    /// Disables the peripheral bus clock.
     fn disable(rcc: &mut Rcc);
+
+    /// Pulses the peripheral reset bit in `RCC_*RSTR` to restore hardware reset defaults.
+    ///
+    /// Hardware shares some reset bits across peripherals: `DMA1` and `DMA2` reset `DMAMUX`,
+    /// `SYSCFG` shares reset with `COMP` and `VREFBUF`, and `FDCAN1`/`FDCAN2` share one reset
+    /// bit on `stm32g0b1`.
     fn reset(rcc: &mut Rcc);
 }
 

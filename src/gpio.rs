@@ -1,3 +1,5 @@
+//! Typestate General-Purpose Input/Output (`GPIO`) ports and pins.
+
 use core::marker::PhantomData;
 
 pub use crate::pac::gpioa::ospeedr::OUTPUT_SPEED as Speed;
@@ -169,8 +171,11 @@ macro_rules! gpio {
         $i:literal, $default_mode:ty, $afreg:ident,
         $muxreg:ident, $muxbits:ident),)+]) => {
     paste! {
+        #[doc = concat!("Pin handles for `", stringify!($GPIO), "`.")]
         pub mod [<$GPIO:lower>] {
-            use core::marker::PhantomData;
+            //! Typestate General-Purpose Input/Output (`GPIO`) ports and pins.
+
+use core::marker::PhantomData;
 
             use super::{
                 AltFunction, Alternate, Analog, EXTI, Floating, GpioExt, Input, OpenDrain, Output,
@@ -194,6 +199,7 @@ macro_rules! gpio {
                 }
             }
 
+            #[doc = concat!("Owned pin handles returned by `", stringify!($GPIO), "::split`.")]
             #[derive(Debug)]
             pub struct Parts {
                 $(
@@ -202,6 +208,7 @@ macro_rules! gpio {
             }
 
             $(
+                #[doc = concat!("Typestate handle for pin `", stringify!($PXi), "` in mode `MODE`.")]
                 #[derive(Debug)]
                 pub struct $PXi<MODE> {
                     _mode: PhantomData<MODE>,
@@ -308,6 +315,10 @@ macro_rules! gpio {
                     }
 
                     /// Configures the pin for push-pull alternate function `N` with pull resistors disabled.
+                    ///
+                    /// Valid values of `N` are `0..=7` on `stm32g071` and `0..=10` on `stm32g0b1`.
+                    /// Leaves `GPIOx_OSPEEDR` unchanged until [`Self::set_speed`] or
+                    /// [`Self::speed`] is called.
                     pub fn into_alternate<const N: u8>(self) -> $PXi<Alternate<N, PushPull>>
                     where
                         Alternate<N, PushPull>: AF,
@@ -327,6 +338,10 @@ macro_rules! gpio {
                     }
 
                     /// Configures the pin for open-drain alternate function `N` with pull resistors disabled.
+                    ///
+                    /// Valid values of `N` are `0..=7` on `stm32g071` and `0..=10` on `stm32g0b1`.
+                    /// Leaves `GPIOx_OSPEEDR` unchanged until [`Self::set_speed`] or
+                    /// [`Self::speed`] is called.
                     pub fn into_alternate_open_drain<const N: u8>(
                         self,
                     ) -> $PXi<Alternate<N, OpenDrain>>
@@ -443,12 +458,12 @@ macro_rules! gpio {
                 where
                     MODE: Interruptable,
                 {
-                    /// Routes this pin's port to `EXTI` line `$i` in `EXTI_EXTICRx`.
+                    #[doc = concat!("Routes this pin's port to `EXTI` line `", stringify!($i), "` in `EXTI_EXTICRx`.")]
                     pub fn make_interrupt_source(&mut self, exti: &mut EXTI) {
                         exti.$muxreg().modify(|_, w| w.$muxbits().$port());
                     }
 
-                    /// Sets the active `EXTI` trigger edge(s) for line `$i`, clearing unselected edges.
+                    #[doc = concat!("Sets the active `EXTI` trigger edge(s) for line `", stringify!($i), "`, clearing unselected edges.")]
                     pub fn trigger_on_edge(&mut self, edge: SignalEdge, exti: &mut EXTI) {
                         match edge {
                             SignalEdge::Rising => {

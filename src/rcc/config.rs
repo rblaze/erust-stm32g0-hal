@@ -1,3 +1,5 @@
+//! System clock tree ([`Config`]) and `HSI16`-driven `PLL` ([`PllConfig`]) configuration builders.
+
 use fugit::HertzU32;
 
 /// `APB` bus clock (`PCLK`) prescaler.

@@ -1,3 +1,6 @@
+//! Basic (`TIM6`/`TIM7`), general-purpose (`TIM2`/`TIM3`, plus `TIM4` on `stm32g0b1`), advanced
+//! (`TIM1`), and low-power (`LPTIM1`/`LPTIM2`) timer and PWM drivers.
+
 mod lptim;
 mod tim1;
 mod timers;

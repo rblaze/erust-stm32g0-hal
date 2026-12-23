@@ -1,3 +1,6 @@
+//! Power control (`PWR`) driver for Stop mode selection (`Stop 0`/`Stop 1`), Flash power-down,
+//! and `VCORE` Range 1 scaling.
+
 use crate::pac::pwr::RegisterBlock;
 use crate::pac::pwr::cr1::{FPD_STOP, LPMS};
 use crate::pac::{PWR, RCC};

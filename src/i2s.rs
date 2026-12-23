@@ -20,6 +20,12 @@
 //! both Left and Right slots per frame). The HAL performs no audio format conversion; callers
 //! playing mono assets to a stereo `I2S` sink either store interleaved stereo frames or
 //! duplicate samples in application code.
+//!
+//! # `DMA` Teardown
+//!
+//! Because `SPI_SR.BSY` stays asserted while `I2SE = 1` in Master `TX` mode (RM0444 §35.7.7),
+//! `I2sTx` leaves `wait_tx_idle` as a no-op. After [`crate::dma::Transfer::wait`] returns, call
+//! [`I2sTx::disable`] to drain the final slot and stop `CK`/`WS`.
 
 use core::marker::PhantomData;
 
@@ -647,7 +653,8 @@ pub trait I2sExt: Instance + Sized {
         SD: SdPin<Self>,
         MCK: MckPin<Self>;
 
-    /// Configures `self` as an `I2S` Master receiver.
+    /// Configures `self` as an `I2S` Master receiver (`I2SE` remains `0` until [`I2sRx::enable`],
+    /// [`I2sRx::read`], or `DMA` `start_rx`).
     fn i2s_master_rx<CK, WS, SD, MCK>(
         self,
         ck: CK,
@@ -664,6 +671,10 @@ pub trait I2sExt: Instance + Sized {
         MCK: MckPin<Self>;
 
     /// Configures `self` as an `I2S` Slave transmitter (consuming external `CK` and `WS`).
+    ///
+    /// Selects [`I2sClock::Sysclk`] in `RCC_CCIPRx` to guarantee `f_I2SxCLK >= f_PCLK`
+    /// (RM0444 §35.7.4). Leaves `I2SE = 0` until [`I2sTx::enable`], [`I2sTx::write`], or `DMA`
+    /// `start_tx`.
     fn i2s_slave_tx<CK, WS, SD>(
         self,
         ck: CK,
@@ -678,6 +689,10 @@ pub trait I2sExt: Instance + Sized {
         SD: SdPin<Self>;
 
     /// Configures `self` as an `I2S` Slave receiver (consuming external `CK` and `WS`).
+    ///
+    /// Selects [`I2sClock::Sysclk`] in `RCC_CCIPRx` to guarantee `f_I2SxCLK >= f_PCLK`
+    /// (RM0444 §35.7.4). Leaves `I2SE = 0` until [`I2sRx::enable`], [`I2sRx::read`], or `DMA`
+    /// `start_rx`.
     fn i2s_slave_rx<CK, WS, SD>(
         self,
         ck: CK,
@@ -1285,6 +1300,9 @@ impl<I2S: Instance, W: Sample> dma::TxTarget<W> for I2sTx<I2S> {}
 
 impl<I2S: Instance> I2sRx<I2S> {
     /// Receives `words` (`i16` or `u16`) using blocking `RXNE` polling, enabling `I2SE` if needed.
+    ///
+    /// Leaves `I2SE = 1` on return so consecutive reads stay gapless; call [`Self::disable`] to
+    /// stop `CK`/`WS`.
     pub fn read<W: Sample>(&mut self, words: &mut [W]) -> Result<(), Error> {
         if words.is_empty() {
             return Ok(());

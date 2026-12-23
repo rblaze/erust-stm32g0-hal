@@ -1,3 +1,5 @@
+//! Low-power timer (`LPTIM1`/`LPTIM2`) kernel clock source selector ([`LptimClock`]).
+
 use super::Rcc;
 use crate::pac::{LPTIM1, LPTIM2};
 

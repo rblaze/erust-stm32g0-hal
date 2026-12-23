@@ -1,3 +1,6 @@
+//! Blocking `I2C` controller driver (`I2C1`, `I2C2`, and `I2C3` on `stm32g0b1`) implementing
+//! `embedded-hal` v1 7-bit transactions with automatic `RELOAD` multi-chunking.
+
 use embedded_hal::i2c;
 use thiserror::Error;
 
@@ -57,6 +60,9 @@ pub struct Config {
 
 impl Config {
     /// Builds an `I2C` configuration from an STM32CubeMX `I2C_TIMINGR` value.
+    ///
+    /// `cubemx_bits` must match the active [`crate::rcc::Rcc::pclk`] frequency because
+    /// `RCC_CCIPR.I2CxSEL` remains at its `PCLK` reset selection.
     ///
     /// Internal GPIO pull-ups default to disabled because `I2C` buses normally provide
     /// external pull-up resistors; call [`Self::enable_internal_pull_up`] when relying on
@@ -151,7 +157,9 @@ impl i2c::Error for Error {
     }
 }
 
-/// Blocking `I2C` controller driver.
+/// Blocking `I2C` controller driver supporting 7-bit addressing (`embedded-hal` v1 `I2c`).
+///
+/// Automatically chains `RELOAD` chunks when a contiguous read or write run exceeds `255` bytes.
 #[derive(Debug)]
 pub struct I2c<I2C> {
     i2c: I2C,

@@ -1,3 +1,5 @@
+//! Advanced timer (`TIM1`) kernel clock source selector ([`Tim1Clock`]).
+
 use fugit::HertzU32;
 
 use super::Rcc;

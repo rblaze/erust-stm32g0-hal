@@ -796,8 +796,8 @@ impl<CH: DmaChannel, TARGET: TxTarget<W>, W: Word, const N: usize>
     /// - If `already >= tail_len` (including `tail_len == 0`), halts `DMA` and returns
     ///   [`OneshotTail::AlreadyCompleted`].
     ///
-    /// In both `Ok` cases, [`TxTarget::disable_tx_dma`] disables `DMA` requests without
-    /// shutting down the peripheral itself. The caller must disable or flush the peripheral
+    /// In both `Ok` cases, the target disables peripheral `DMA` requests without shutting down
+    /// the peripheral itself. The caller must disable or flush the peripheral
     /// once the tail finishes (or immediately on [`OneshotTail::AlreadyCompleted`]).
     ///
     /// # Timing Budget

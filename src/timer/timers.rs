@@ -14,19 +14,21 @@ use crate::gpio::gpioe::{PE3, PE4, PE5, PE6};
 #[cfg(feature = "stm32g0b1")]
 use crate::pac::TIM4;
 
+/// Extension trait for constraining a timer peripheral.
 pub trait TimerExt {
+    /// Wraps the timer without enabling its clock or modifying registers until configured.
     fn constrain(self) -> Timer<Self>
     where
         Self: Sized;
 }
 
-/// Wrapper for timer peripheral.
+/// Constrained timer peripheral awaiting counter or PWM configuration.
 #[derive(Debug)]
 pub struct Timer<TIM> {
     pub(super) timer: TIM,
 }
 
-/// Counting timer
+/// Configured timer counter with start, stop, count, and interrupt controls.
 #[derive(Debug)]
 pub struct Counter<TIM> {
     pub(super) timer: TIM,
@@ -109,7 +111,8 @@ macro_rules! common_timer {
             /// Configures the timer as an upcounter with `prescaler` and auto-reload `limit`.
             ///
             /// Generates an update event (`EGR.UG = 1`) so `PSC` and `ARR` take effect on the
-            /// very first period, then clears `SR.UIF` (RM0444 §22.3.2 & §23.3.2).
+            /// very first period, then clears `SR.UIF` (RM0444 §22.3.2 & §23.3.2). Leaves the
+            /// counter stopped (`CEN = 0`); call [`Counter::start`] to begin counting.
             ///
             /// # Panics
             ///
@@ -251,8 +254,10 @@ macro_rules! general_purpose_timer {
         impl Timer<$TIM> {
             /// Configures the timer for 4-channel edge-aligned PWM and returns pre-split owned channels.
             ///
-            /// Programs `ARR = max_duty - 1` with `ARPE = 1` so `CCR = max_duty = ARR + 1`
-            /// reaches 100% duty cycle in PWM Mode 1 while keeping `ARR >= 1` (RM0444 §22.4.15).
+            /// Consumes the timer, fixes `prescaler` and `ARR` across all four channels, and
+            /// starts the counter immediately (`CR1.CEN = 1`). Programs `ARR = max_duty - 1` with
+            /// `ARPE = 1` so `CCR = max_duty = ARR + 1` reaches 100% duty cycle in PWM Mode 1
+            /// while keeping `ARR >= 1` (RM0444 §22.4.15).
             ///
             /// # Panics
             ///
@@ -289,16 +294,16 @@ general_purpose_timer!(TIM3, u16, cnt);
 #[cfg(feature = "stm32g0b1")]
 general_purpose_timer!(TIM4, u16, cnt);
 
-// Type tags for the timer channel 1.
+/// Type tag for timer channel 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel1;
-// Type tags for the timer channel 2.
+/// Type tag for timer channel 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel2;
-// Type tags for the timer channel 3.
+/// Type tag for timer channel 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel3;
-// Type tags for the timer channel 4.
+/// Type tag for timer channel 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Channel4;
 

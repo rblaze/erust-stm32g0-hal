@@ -849,6 +849,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     ///
     /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
     /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
+    ///
+    /// Returns [`dma::Error::InvalidLength`] without modifying hardware if `buf`'s length is `0`
+    /// or exceeds `65535`.
     pub fn read_dma<TXCH, RXCH, BUF>(
         self,
         tx_ch: TXCH,
@@ -868,6 +871,10 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     ///
     /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
     /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
+    ///
+    /// Returns [`dma::Error::OutOfBounds`] if `range` exceeds `buf`'s length or
+    /// `range.start > range.end`, or [`dma::Error::InvalidLength`] if `range.len()` is `0` or
+    /// exceeds `65535`, without modifying hardware.
     pub fn read_dma_range<TXCH, RXCH, BUF>(
         self,
         tx_ch: TXCH,
@@ -891,6 +898,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
     ///
     /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
     /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
+    ///
+    /// Returns [`dma::Error::InvalidLength`] without modifying hardware if `buf`'s length is `0`
+    /// or exceeds `65535`.
     pub fn transfer_in_place_dma<TXCH, RXCH, BUF>(
         self,
         tx_ch: TXCH,
@@ -908,8 +918,9 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
 
     /// Starts a 2-channel non-blocking full-duplex `DMA` transfer from `tx_buf` into `rx_buf`.
     ///
-    /// Returns [`dma::Error::LengthMismatch`] without touching hardware if `tx_buf` and
-    /// `rx_buf` have different element counts.
+    /// Returns [`dma::Error::LengthMismatch`] if `tx_buf` and `rx_buf` have different element
+    /// counts, or [`dma::Error::InvalidLength`] if the length is `0` or exceeds `65535`, without
+    /// modifying hardware.
     ///
     /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
     /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
@@ -932,8 +943,15 @@ impl<SPI: Instance, W: FrameWord> Spi<SPI, W> {
 
     /// Starts a 2-channel non-blocking full-duplex `DMA` transfer over `range` of `tx_buf` and `rx_buf`.
     ///
+    /// `range` indexes both `tx_buf` and `rx_buf`, allowing distinct total buffer lengths as long
+    /// as `range` fits inside both.
+    ///
     /// Pair `tx_ch` and `rx_ch` on the same `DMA` controller (`DMA1`, or `DMA2` on `stm32g0b1`)
     /// so `DMA_CCRx.PL` priority arbitration enforces `RX > TX` (RM0444 §10.4.4).
+    ///
+    /// Returns [`dma::Error::OutOfBounds`] if `range` exceeds either buffer or
+    /// `range.start > range.end`, or [`dma::Error::InvalidLength`] if `range.len()` is `0` or
+    /// exceeds `65535`, without modifying hardware.
     pub fn transfer_dma_range<TXCH, RXCH, TXBUF, RXBUF>(
         self,
         tx_ch: TXCH,
@@ -1542,6 +1560,11 @@ impl<SPI: Instance, TXCH: DmaChannel, RXCH: DmaChannel, BUF, W: FrameWord>
     }
 
     /// Blocks until the transfer completes or faults, tearing down `DMA` and returning all resources.
+    ///
+    /// Do not move an in-flight transfer with `TCIE`/`TEIE` and its NVIC IRQ enabled out of
+    /// reach of its ISR before completion: STM32G0 forbids clearing `DMA_CCRx` interrupt-enable
+    /// bits while `EN = 1` (RM0444 §10.6.3), so an unserviced IRQ preempts thread mode
+    /// continuously.
     pub fn wait(mut self) -> SpiRxDmaResult<SPI, TXCH, RXCH, BUF, W> {
         loop {
             match self.try_wait() {
@@ -1905,6 +1928,11 @@ impl<SPI: Instance, TXCH: DmaChannel, RXCH: DmaChannel, TXBUF, RXBUF, W: FrameWo
     }
 
     /// Blocks until the transfer completes or faults, tearing down `DMA` and returning all resources.
+    ///
+    /// Do not move an in-flight transfer with `TCIE`/`TEIE` and its NVIC IRQ enabled out of
+    /// reach of its ISR before completion: STM32G0 forbids clearing `DMA_CCRx` interrupt-enable
+    /// bits while `EN = 1` (RM0444 §10.6.3), so an unserviced IRQ preempts thread mode
+    /// continuously.
     pub fn wait(mut self) -> SpiFullDuplexDmaResult<SPI, TXCH, RXCH, TXBUF, RXBUF, W> {
         loop {
             match self.try_wait() {

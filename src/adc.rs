@@ -1,3 +1,6 @@
+//! Analog-to-Digital Converter (`ADC`) driver with hardware calibration, `VREFINT` supply
+//! measurement, and automatic voltage-regulator power-down.
+
 use crate::gpio::Analog;
 use crate::gpio::gpioa::{PA0, PA1, PA2, PA3, PA4, PA5, PA6, PA7};
 use crate::gpio::gpiob::{PB0, PB1, PB2, PB10, PB11, PB12};
@@ -171,6 +174,9 @@ impl Adc {
     }
 
     /// Performs a single blocking 12-bit conversion on `pin` and returns the raw count (`0..=4095`).
+    ///
+    /// Enables the internal voltage regulator (`+20 µs`, `t_ADCVREG_STUP`) and `ADEN` for the
+    /// conversion, then disables both before returning to avoid quiescent current in `Stop` modes.
     pub fn read<PIN>(&mut self, pin: &mut PIN) -> u16
     where
         PIN: AdcPin,
