@@ -1,4 +1,4 @@
-//! Typestate General-Purpose Input/Output (`GPIO`) ports and pins.
+//! Typestate General-Purpose Input/Output (`GPIO`) ports, pins, and atomic [`OutputGroup`]s.
 
 use core::marker::PhantomData;
 
@@ -6,6 +6,9 @@ pub use crate::pac::gpioa::ospeedr::OUTPUT_SPEED as Speed;
 pub use crate::pac::gpioa::pupdr::PULL as Pull;
 pub use embedded_hal::digital::PinState;
 use paste::paste;
+
+mod output_group;
+pub use output_group::{OutputGroup, OutputPinArray, OutputPinSet, Port, PortOutputPin};
 
 use crate::pac::gpioa::afrl::ALTERNATE_FUNCTION;
 use crate::pac::{EXTI, GPIOA, GPIOB, GPIOC, GPIOD, GPIOF};
@@ -184,6 +187,19 @@ use core::marker::PhantomData;
             };
             use super::marker::{AF, Interruptable, OutputMode};
 
+            impl super::output_group::sealed::Port for $GPIO {
+                #[allow(unsafe_code)]
+                unsafe fn bsrr() -> &'static crate::pac::gpioa::BSRR {
+                    // SAFETY: `$GPIO::ptr()` points to the static MMIO register block for this
+                    // port. Callers only set `BSn`/`BRn` bits for pins they exclusively own, and
+                    // `GPIOx_BSRR` writes update `ODR` atomically without disturbing unreferenced
+                    // pins (RM0444 §7.3.6).
+                    unsafe { (*$GPIO::ptr()).bsrr() }
+                }
+            }
+
+            impl super::output_group::Port for $GPIO {}
+
             impl GpioExt for $GPIO {
                 type Parts = Parts;
 
@@ -216,6 +232,12 @@ use core::marker::PhantomData;
 
                 #[allow(unsafe_code)]
                 impl<MODE> $PXi<MODE> {
+                    #[cfg(test)]
+                    #[allow(dead_code)]
+                    pub(crate) const fn mock() -> Self {
+                        Self { _mode: PhantomData }
+                    }
+
                     #[inline(always)]
                     fn write_output_state(initial_state: PinState) {
                         let rb = unsafe { &(*$GPIO::ptr()) };
@@ -524,6 +546,13 @@ use core::marker::PhantomData;
                         self.is_set_high().map(|v| !v)
                     }
                 }
+
+                impl<MODE> super::output_group::sealed::PortOutputPin for $PXi<Output<MODE>> {
+                    type Port = $GPIO;
+                    const PIN: u8 = $i;
+                }
+
+                impl<MODE> super::output_group::PortOutputPin for $PXi<Output<MODE>> {}
             )+
         }
     }
