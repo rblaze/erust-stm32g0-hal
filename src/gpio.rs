@@ -178,7 +178,7 @@ macro_rules! gpio {
         pub mod [<$GPIO:lower>] {
             //! Typestate General-Purpose Input/Output (`GPIO`) ports and pins.
 
-use core::marker::PhantomData;
+            use core::marker::PhantomData;
 
             use super::{
                 AltFunction, Alternate, Analog, EXTI, Floating, GpioExt, Input, OpenDrain, Output,
