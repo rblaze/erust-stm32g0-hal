@@ -45,7 +45,7 @@ RUSTDOCFLAGS="-D rustdoc::all" cargo doc --no-deps --features stm32g0b1
 
 | Module | Files | Responsibility |
 | --- | --- | --- |
-| `rcc` | `src/rcc.rs`, `src/rcc/{config,i2s,lptim,reset_enable,tim1}.rs` | Clock tree (`RccExt`, `Config`, `PllConfig`), `ResetEnable` clock gating and reset, kernel clock selectors (`i2s`, `lptim`, `tim1`), busy-wait `delay_us` |
+| `rcc` | `src/rcc.rs`, `src/rcc/{config,i2s,lptim,reset_enable,tim1,usart}.rs` | Clock tree (`RccExt`, `Config`, `PllConfig`), `ResetEnable` clock gating and reset, kernel clock selectors (`i2s`, `lptim`, `tim1`, `usart`), busy-wait `delay_us` |
 | `pwr` | `src/pwr.rs` | `PwrExt`, `Pwr`, `PwrClock`, `StopMode::{Stop0, Stop1}`, `VOS` Range 1 promotion, Flash power-down in Stop mode |
 | `gpio` | `src/gpio.rs` | `GpioExt`, typestate pins (`Input`, `Output`, `Analog`, `Alternate<AF>`), `AltFunction`, `SignalEdge` |
 | `exti` | `src/exti.rs` | `ExtiExt`, `Event` trigger setup and pending flag handling |
@@ -56,6 +56,7 @@ RUSTDOCFLAGS="-D rustdoc::all" cargo doc --no-deps --features stm32g0b1
 | `i2c` | `src/i2c.rs` | `I2cExt`, `I2c`, multi-chunk reload transfers (`embedded-hal` v1 `I2c`) |
 | `iwdg` | `src/iwdg.rs` | `IwdgExt`, `Iwdg` independent watchdog |
 | `timer` | `src/timer.rs`, `src/timer/{timers,tim1,lptim}.rs` | `TIM6`/`TIM7` basic counters; `TIM2`/`TIM3`/`TIM4` counters and pre-split `PwmChannels`/`PwmPin`; `TIM1` counter, standard PWM, and `advanced_pwm` (`Tim1Pwm`, `Tim1Control`, dead-time, complementary outputs); `LPTIM1`/`LPTIM2` low-power timers |
+| `usart` | `src/usart.rs` | `UsartExt`, `FullUsartExt`, split `Tx`/`Rx`, `NoTx`/`NoRx`, FIFOs, `embedded-io` traits, and `DMA` TX/RX targets |
 | `usb` | `src/usb.rs`, `src/usb/{btable,buffers,device,endpoint}.rs` | `stm32g0b1` only: `UsbExt`, `Bus` implementing `usb-device` |
 
 ## Design Conventions & Invariants

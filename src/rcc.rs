@@ -6,6 +6,7 @@ pub mod i2s;
 pub mod lptim;
 mod reset_enable;
 pub mod tim1;
+pub mod usart;
 
 use self::config::{ApbPrescaler, Config, PllConfig, Prescaler, SysclkSource};
 use crate::pac::rcc::pllcfgr::PLLSRC;

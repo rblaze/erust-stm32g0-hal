@@ -29,6 +29,7 @@ pub mod pwr;
 pub mod rcc;
 pub mod spi;
 pub mod timer;
+pub mod usart;
 #[cfg(feature = "stm32g0b1")]
 pub mod usb;
 
