@@ -157,7 +157,7 @@ macro_rules! common_timer {
 
 macro_rules! basic_timer {
     ($TIM:ident, $REG:tt) => {
-        common_timer!($TIM, $REG, cnt);
+        common_timer!($TIM, $REG, cnt16);
 
         impl Counter<$TIM> {
             /// Unmasks `event` in `TIMx_DIER`.
@@ -290,9 +290,9 @@ macro_rules! general_purpose_timer {
 }
 
 general_purpose_timer!(TIM2, u32, cnt32);
-general_purpose_timer!(TIM3, u16, cnt);
+general_purpose_timer!(TIM3, u16, cnt16);
 #[cfg(feature = "stm32g0b1")]
-general_purpose_timer!(TIM4, u16, cnt);
+general_purpose_timer!(TIM4, u16, cnt16);
 
 /// Type tag for timer channel 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
