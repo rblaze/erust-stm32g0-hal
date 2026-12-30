@@ -124,25 +124,24 @@ pub struct Dma2Channels {
     pub ch5: Channel<DMA2, 5>,
 }
 
-/// Writes `DMAMUX_CxCR` for channel `mux_channel` (`0..=6` on G071, `0..=11` on G0B1).
-///
-/// Uses direct offset addressing from `DMAMUX::ptr()` because the `stm32g0b1` PAC SVD
-/// omits `CCR[7..12]` (routed to `DMA2`) and truncates `DMAREQ_ID` to 6 bits instead of
-/// the 7-bit `[6:0]` field defined in RM0444 §11.6.1 (required for request IDs `>= 64`
-/// such as `LPUART2`, `SPI3`, `TIM4`, `USART5`, and `USART6`).
-// TODO(https://github.com/stm32-rs/stm32-rs/pull/1327): Switch to typed PAC `DMAMUX`
-// `CCR` register access once the upstream SVD fix lands.
-#[allow(unsafe_code)]
-fn set_dmamux_request(mux_channel: u8, request_id: u8) {
+fn set_dmamux_request_reg(
+    dmamux: &crate::pac::dmamux::RegisterBlock,
+    mux_channel: u8,
+    request: Request,
+) {
     debug_assert!(usize::from(mux_channel) < MAX_DMAMUX_CHANNELS);
-    debug_assert!(request_id <= 0x7F);
-    // SAFETY: `DMAMUX` maps 32-bit `CxCR` registers consecutively at `0x4002_0800 + 4 * x`
-    // (RM0444 §11.6.1). The caller owns the unique `Channel` bound to `mux_channel`, so no
-    // concurrent write to this register can occur.
-    unsafe {
-        let base = DMAMUX::ptr().cast::<u32>().cast_mut();
-        core::ptr::write_volatile(base.add(usize::from(mux_channel)), u32::from(request_id));
-    }
+    dmamux
+        .ccr(usize::from(mux_channel))
+        .write(|w| w.dmareq_id().variant(request.into()));
+}
+
+/// Writes `DMAMUX_CxCR` for channel `mux_channel` (`0..=6` on G071, `0..=11` on G0B1).
+#[allow(unsafe_code)]
+fn set_dmamux_request(mux_channel: u8, request: Request) {
+    // SAFETY: The caller owns the unique `Channel` bound to `mux_channel` (`DMAMUX_CxCR`),
+    // so no concurrent write to this channel's `CCR` register can occur.
+    let dmamux = unsafe { &*DMAMUX::ptr() };
+    set_dmamux_request_reg(dmamux, mux_channel, request);
 }
 
 /// Coherent single-read snapshot of a channel's `DMA_ISR` status flags.
@@ -276,7 +275,7 @@ macro_rules! impl_dma_controller {
 
                 debug_assert!(ch.cr().read().en().is_disabled());
                 rb.ifcr().write(|w| w.cgif(ch_idx).clear());
-                set_dmamux_request(mux_ch, transfer.request as u8);
+                set_dmamux_request(mux_ch, transfer.request);
 
                 // SAFETY: `peripheral_addr`, `memory_addr`, and `count` are validated by
                 // the caller's safety contract before enabling the channel.
@@ -406,7 +405,7 @@ macro_rules! impl_dma_controller {
                 }
                 ch.cr().reset();
                 rb.ifcr().write(|w| w.cgif(ch_idx).clear());
-                set_dmamux_request(mux_ch, Request::MemToMem as u8);
+                set_dmamux_request(mux_ch, Request::MemToMem);
                 // Ensure all completed DMA writes to RAM are visible to subsequent CPU reads.
                 compiler_fence(Ordering::SeqCst);
             }
@@ -430,7 +429,7 @@ macro_rules! impl_dma_controller {
                 let ch = rb.ch(usize::from(ch_idx));
 
                 rb.ifcr().write(|w| w.cgif(ch_idx).clear());
-                set_dmamux_request(mux_ch, Request::MemToMem as u8);
+                set_dmamux_request(mux_ch, Request::MemToMem);
 
                 // RM0444 §10.6.3: with DIR = 0 in MEM2MEM mode, CPAR is source and CMAR is destination.
                 ch.par().write(|w| unsafe { w.pa().bits(src_addr) });
@@ -727,20 +726,32 @@ mod test {
     }
 
     #[test]
-    fn test_dmamux_ccr_stride_matches_pac() {
+    fn test_dmamux_ccr_stride_and_request_writes() {
         assert_eq!(DMAMUX::ptr() as usize, 0x4002_0800);
 
-        // Verify PAC `ccr(i)` stride on a valid stack-allocated block rather than
-        // dereferencing unmapped MMIO memory on the host.
+        // Verify PAC `ccr(i)` stride and typed `DMAREQ_ID` writes on a stack-allocated block
+        // rather than dereferencing unmapped MMIO memory on the host.
         let storage = core::mem::MaybeUninit::<crate::pac::dmamux::RegisterBlock>::zeroed();
         #[allow(unsafe_code)]
         // SAFETY: `RegisterBlock` consists solely of `Reg<...>` (`UnsafeCell<u32>`) fields
         // and padding bytes, for which an all-zero bit pattern is valid.
         let rb = unsafe { storage.assume_init_ref() };
         let base = core::ptr::from_ref(rb) as usize;
-        for i in 0..7usize {
+        for i in 0..MAX_DMAMUX_CHANNELS {
             let reg_addr = rb.ccr(i).as_ptr() as usize;
             assert_eq!(reg_addr, base + i * 4);
+
+            set_dmamux_request_reg(rb, i as u8, Request::Spi1Tx);
+            assert_eq!(rb.ccr(i).read().bits(), Request::Spi1Tx as u32);
+
+            set_dmamux_request_reg(rb, i as u8, Request::MemToMem);
+            assert_eq!(rb.ccr(i).read().bits(), Request::MemToMem as u32);
+        }
+
+        #[cfg(feature = "stm32g0b1")]
+        {
+            set_dmamux_request_reg(rb, 11, Request::Usart6Tx);
+            assert_eq!(rb.ccr(11).read().bits(), 77);
         }
     }
 }

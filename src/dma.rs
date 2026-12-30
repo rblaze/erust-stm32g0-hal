@@ -25,9 +25,8 @@ pub(crate) mod transfer;
 
 use thiserror::Error;
 
-// TODO(https://github.com/stm32-rs/stm32-rs/pull/1327): Revise this PAC re-export once the
-// upstream PR merges, as the trade-offs between re-exporting and a HAL-owned enum may change.
 pub use crate::pac::dma1::ch::cr::PL as Priority;
+use crate::pac::dmamux::ccr::DMAREQ_ID;
 
 pub use buffer::{BytesBuf, Half, HalfBuf, ReadBuffer, Word, WriteBuffer};
 pub use channel::{Channel, Dma1Channels, DmaChannel, DmaExt, DmaMux1, DmaMuxExt, DmaMuxParts};
@@ -254,6 +253,105 @@ pub enum Request {
     Usart6Tx = 77,
 }
 
+impl From<Request> for DMAREQ_ID {
+    fn from(request: Request) -> Self {
+        match request {
+            Request::MemToMem => Self::None,
+            Request::Generator0 => Self::DmamuxReqGen0,
+            Request::Generator1 => Self::DmamuxReqGen1,
+            Request::Generator2 => Self::DmamuxReqGen2,
+            Request::Generator3 => Self::DmamuxReqGen3,
+            Request::Adc => Self::Adc,
+            Request::Dac1Ch1 => Self::DacCh1,
+            Request::Dac1Ch2 => Self::DacCh2,
+            Request::I2c1Rx => Self::I2c1Rx,
+            Request::I2c1Tx => Self::I2c1Tx,
+            Request::I2c2Rx => Self::I2c2Rx,
+            Request::I2c2Tx => Self::I2c2Tx,
+            Request::LpUart1Rx => Self::Lpuart1Rx,
+            Request::LpUart1Tx => Self::Lpuart1Tx,
+            Request::Spi1Rx => Self::Spi1Rx,
+            Request::Spi1Tx => Self::Spi1Tx,
+            Request::Spi2Rx => Self::Spi2Rx,
+            Request::Spi2Tx => Self::Spi2Tx,
+            Request::Tim1Ch1 => Self::Tim1Ch1,
+            Request::Tim1Ch2 => Self::Tim1Ch2,
+            Request::Tim1Ch3 => Self::Tim1Ch3,
+            Request::Tim1Ch4 => Self::Tim1Ch4,
+            Request::Tim1TrigCom => Self::Tim1TrigCom,
+            Request::Tim1Up => Self::Tim1Up,
+            Request::Tim2Ch1 => Self::Tim2Ch1,
+            Request::Tim2Ch2 => Self::Tim2Ch2,
+            Request::Tim2Ch3 => Self::Tim2Ch3,
+            Request::Tim2Ch4 => Self::Tim2Ch4,
+            Request::Tim2Trig => Self::Tim2Trig,
+            Request::Tim2Up => Self::Tim2Up,
+            Request::Tim3Ch1 => Self::Tim3Ch1,
+            Request::Tim3Ch2 => Self::Tim3Ch2,
+            Request::Tim3Ch3 => Self::Tim3Ch3,
+            Request::Tim3Ch4 => Self::Tim3Ch4,
+            Request::Tim3Trig => Self::Tim3Trig,
+            Request::Tim3Up => Self::Tim3Up,
+            Request::Tim6Up => Self::Tim6Up,
+            Request::Tim7Up => Self::Tim7Up,
+            Request::Tim15Ch1 => Self::Tim15Ch1,
+            Request::Tim15Ch2 => Self::Tim15Ch2,
+            Request::Tim15TrigCom => Self::Tim15TrigCom,
+            Request::Tim15Up => Self::Tim15Up,
+            Request::Tim16Ch1 => Self::Tim16Ch1,
+            Request::Tim16Com => Self::Tim16Com,
+            Request::Tim16Up => Self::Tim16Up,
+            Request::Tim17Ch1 => Self::Tim17Ch1,
+            Request::Tim17Com => Self::Tim17Com,
+            Request::Tim17Up => Self::Tim17Up,
+            Request::Usart1Rx => Self::Usart1Rx,
+            Request::Usart1Tx => Self::Usart1Tx,
+            Request::Usart2Rx => Self::Usart2Rx,
+            Request::Usart2Tx => Self::Usart2Tx,
+            Request::Usart3Rx => Self::Usart3Rx,
+            Request::Usart3Tx => Self::Usart3Tx,
+            Request::Usart4Rx => Self::Usart4Rx,
+            Request::Usart4Tx => Self::Usart4Tx,
+            Request::Ucpd1Rx => Self::Ucpd1Rx,
+            Request::Ucpd1Tx => Self::Ucpd1Tx,
+            Request::Ucpd2Rx => Self::Ucpd2Rx,
+            Request::Ucpd2Tx => Self::Ucpd2Tx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::I2c3Rx => Self::I2c3Rx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::I2c3Tx => Self::I2c3Tx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::LpUart2Rx => Self::Lpuart2Rx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::LpUart2Tx => Self::Lpuart2Tx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Spi3Rx => Self::Spi3Rx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Spi3Tx => Self::Spi3Tx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Tim4Ch1 => Self::Tim4Ch1,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Tim4Ch2 => Self::Tim4Ch2,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Tim4Ch3 => Self::Tim4Ch3,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Tim4Ch4 => Self::Tim4Ch4,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Tim4Trig => Self::Tim4Trig,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Tim4Up => Self::Tim4Up,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Usart5Rx => Self::Usart5Rx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Usart5Tx => Self::Usart5Tx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Usart6Rx => Self::Usart6Rx,
+            #[cfg(feature = "stm32g0b1")]
+            Request::Usart6Tx => Self::Usart6Tx,
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -280,22 +378,34 @@ mod test {
 
     #[test]
     fn test_request_ids_match_rm0444() {
-        assert_eq!(Request::MemToMem as u8, 0);
-        assert_eq!(Request::Adc as u8, 5);
-        assert_eq!(Request::I2c1Rx as u8, 10);
-        assert_eq!(Request::Spi1Rx as u8, 16);
-        assert_eq!(Request::Spi1Tx as u8, 17);
-        assert_eq!(Request::Spi2Rx as u8, 18);
-        assert_eq!(Request::Spi2Tx as u8, 19);
-        assert_eq!(Request::Usart1Rx as u8, 50);
-        assert_eq!(Request::Usart1Tx as u8, 51);
-        #[cfg(feature = "stm32g0b1")]
-        {
-            assert_eq!(Request::I2c3Rx as u8, 62);
-            assert_eq!(Request::LpUart2Rx as u8, 64);
-            assert_eq!(Request::Spi3Rx as u8, 66);
-            assert_eq!(Request::Spi3Tx as u8, 67);
-            assert_eq!(Request::Usart6Tx as u8, 77);
+        let checks = [
+            (Request::MemToMem, 0),
+            (Request::Generator0, 1),
+            (Request::Adc, 5),
+            (Request::Dac1Ch1, 8),
+            (Request::I2c1Rx, 10),
+            (Request::LpUart1Rx, 14),
+            (Request::Spi1Rx, 16),
+            (Request::Spi1Tx, 17),
+            (Request::Spi2Rx, 18),
+            (Request::Spi2Tx, 19),
+            (Request::Usart1Rx, 50),
+            (Request::Usart1Tx, 51),
+            #[cfg(feature = "stm32g0b1")]
+            (Request::I2c3Rx, 62),
+            #[cfg(feature = "stm32g0b1")]
+            (Request::LpUart2Rx, 64),
+            #[cfg(feature = "stm32g0b1")]
+            (Request::Spi3Rx, 66),
+            #[cfg(feature = "stm32g0b1")]
+            (Request::Spi3Tx, 67),
+            #[cfg(feature = "stm32g0b1")]
+            (Request::Usart6Tx, 77),
+        ];
+
+        for (req, id) in checks {
+            assert_eq!(req as u8, id);
+            assert_eq!(u8::from(DMAREQ_ID::from(req)), id);
         }
     }
 }

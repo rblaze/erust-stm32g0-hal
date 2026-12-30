@@ -449,20 +449,16 @@ macro_rules! impl_spi_instance {
     (@i2s $self:ident, has_i2s) => {
         $self.i2scfgr().modify(|_, w| w.i2smod().spimode().i2se().disabled());
     };
-    (@i2s $self:ident, spi_only_pre_1323) => {
-        // TODO(https://github.com/stm32-rs/stm32-rs/pull/1323): Replace with a no-op `{}` once
-        // PR #1323 merges and removes non-existent `I2SCFGR` from `SPI2` (G071) and `SPI3` (G0B1).
-        $self.i2scfgr().modify(|_, w| w.i2smod().spimode().i2se().disabled());
-    };
+    (@i2s $self:ident, spi_only) => {};
 }
 
 impl_spi_instance!(SPI1, Spi1Tx, Spi1Rx, has_i2s);
 #[cfg(feature = "stm32g071")]
-impl_spi_instance!(SPI2, Spi2Tx, Spi2Rx, spi_only_pre_1323);
+impl_spi_instance!(SPI2, Spi2Tx, Spi2Rx, spi_only);
 #[cfg(feature = "stm32g0b1")]
 impl_spi_instance!(SPI2, Spi2Tx, Spi2Rx, has_i2s);
 #[cfg(feature = "stm32g0b1")]
-impl_spi_instance!(SPI3, Spi3Tx, Spi3Rx, spi_only_pre_1323);
+impl_spi_instance!(SPI3, Spi3Tx, Spi3Rx, spi_only);
 
 macro_rules! spi_pins {
     ($SPI:ident, sck: [$(($sck_pin:ident, $sck_af:ident)),+ $(,)?], miso: [$(($miso_pin:ident, $miso_af:ident)),+ $(,)?], mosi: [$(($mosi_pin:ident, $mosi_af:ident)),+ $(,)?]) => {
@@ -529,10 +525,6 @@ spi_pins!(
 );
 
 fn write_cr2_8bit<SPI: sealed::Instance>(spi: &SPI, size: DataSize8) {
-    // Write all CR2 fields explicitly instead of calling `.cr2().reset()`, because `stm32g071`
-    // currently emits `RESET_VALUE = 0` rather than `0x0700` (RM0444 §35.9.2).
-    // TODO(https://github.com/stm32-rs/stm32-rs/pull/1323): `CR2::RESET_VALUE` becomes `0x0700`
-    // on both chips once PR #1323 merges, though explicit `.write()` still sets `FRXTH = Quarter`.
     spi.cr2().write(|w| {
         w.ds()
             .variant(size.to_ds())
@@ -562,7 +554,6 @@ fn write_cr2_8bit<SPI: sealed::Instance>(spi: &SPI, size: DataSize8) {
 }
 
 fn write_cr2_16bit<SPI: sealed::Instance>(spi: &SPI, size: DataSize16) {
-    // TODO(https://github.com/stm32-rs/stm32-rs/pull/1323): See `write_cr2_8bit` note on `CR2` reset value.
     spi.cr2().write(|w| {
         w.ds()
             .variant(size.to_ds())

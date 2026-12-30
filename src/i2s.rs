@@ -846,52 +846,21 @@ fn write_i2scfgr<I2S: Instance>(
             DataFormat::Data24Channel32 => w.datlen().twenty_four_bit().chlen().thirty_two_bit(),
             DataFormat::Data32Channel32 => w.datlen().thirty_two_bit().chlen().thirty_two_bit(),
         };
-        let w = w
-            .ckpol()
+        w.ckpol()
             .variant(clock_polarity)
             .i2scfg()
             .variant(mode)
             .i2smod()
             .i2smode()
             .i2se()
-            .disabled();
-        #[cfg(feature = "stm32g0b1")]
-        {
-            w.astrten().bit(async_start)
-        }
-        #[cfg(feature = "stm32g071")]
-        {
-            let _ = async_start;
-            w
-        }
+            .disabled()
+            .astrten()
+            .bit(async_start)
     });
-
-    // TODO(https://github.com/stm32-rs/stm32-rs/pull/1323): Remove this raw bit-12 write and use
-    // typed `w.astrten().bit(async_start)` unconditionally once PR #1323 adds `ASTRTEN` on G071.
-    #[cfg(feature = "stm32g071")]
-    if async_start {
-        const I2SCFGR_ASTRTEN: u16 = 1 << 12;
-        #[allow(unsafe_code)]
-        i2s.i2scfgr()
-            .modify(|r, w| unsafe { w.bits(r.bits() | I2SCFGR_ASTRTEN) });
-    }
 }
 
 fn clear_cr2<I2S: Instance>(i2s: &I2S) {
-    // TODO(https://github.com/stm32-rs/stm32-rs/pull/1323): `stm32g071` `CR2::RESET_VALUE` is `0`
-    // pre-#1323 rather than `0x0700`; write fields explicitly rather than calling `.cr2().reset()`.
-    i2s.cr2().write(|w| {
-        w.txdmaen()
-            .disabled()
-            .rxdmaen()
-            .disabled()
-            .txeie()
-            .masked()
-            .rxneie()
-            .masked()
-            .errie()
-            .masked()
-    });
+    i2s.cr2().reset();
 }
 
 impl<I2S: Instance, DIR> I2s<I2S, DIR> {
@@ -942,8 +911,6 @@ impl<I2S: Instance, DIR> I2s<I2S, DIR> {
         clear_cr2(&i2s);
 
         // RM0444 §35.7.5: program I2SPR and I2SCFGR while I2SE == 0.
-        // TODO(https://github.com/stm32-rs/stm32-rs/pull/1323): Avoid `.i2spr().reset()` on G071
-        // where pre-#1323 `RESET_VALUE` is `0` instead of `0x0002` (forbidden `I2SDIV = 0`).
         #[allow(unsafe_code)]
         i2s.i2spr().write(|w| {
             let w = unsafe { w.i2sdiv().bits(resolved.div) };
