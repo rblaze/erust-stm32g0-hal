@@ -50,7 +50,11 @@ use crate::gpio::{AltFunction, Pull, Speed};
 use crate::pac::usart1::cr1::{M0, M1};
 use crate::pac::usart1::cr3::{RXFTCFG, TXFTCFG};
 use crate::pac::usart1::presc::PRESCALER;
-use crate::pac::usart1::{ICR, RegisterBlock, isr};
+use crate::pac::usart1::{BRR, RDR, RegisterBlock as FullRegisterBlock, TDR};
+#[cfg(feature = "stm32g071")]
+use crate::pac::usart3::RegisterBlock as BasicRegisterBlock;
+#[cfg(feature = "stm32g0b1")]
+use crate::pac::usart4::RegisterBlock as BasicRegisterBlock;
 use crate::pac::{USART1, USART2, USART3, USART4};
 #[cfg(feature = "stm32g0b1")]
 use crate::pac::{USART5, USART6};
@@ -455,19 +459,76 @@ pub struct NoRx;
 mod sealed {
     use core::ops::Deref;
 
-    use super::{RegisterBlock, Request};
+    use super::{Config, FullRegisterBlock, Request, RxEvent, TxEvent};
     use crate::gpio::{Pull, Speed};
+    use crate::pac::usart1::{BRR, RDR, TDR};
     use crate::rcc::{Rcc, ResetEnable};
 
-    pub trait Instance: Deref<Target = RegisterBlock> + ResetEnable {
+    /// Snapshot of common `USART_ISR` status flags shared across full and basic instances.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IsrFlags {
+        pub tx_ready: bool,
+        pub rx_ready: bool,
+        pub tc: bool,
+        pub idle: bool,
+        pub ore: bool,
+        pub fe: bool,
+        pub pe: bool,
+        pub ne: bool,
+    }
+
+    impl IsrFlags {
+        #[inline(always)]
+        pub(super) fn has_immediate_rx_error(self) -> bool {
+            self.ore || (self.rx_ready && (self.fe || self.pe || self.ne))
+        }
+    }
+
+    pub trait UsartRegs {
+        fn brr(&self) -> &BRR;
+        fn rdr(&self) -> &RDR;
+        fn tdr(&self) -> &TDR;
+        fn isr_flags(&self) -> IsrFlags;
+        fn configure_basic(
+            &self,
+            config: &Config,
+            brr: u16,
+            enable_te: bool,
+            enable_re: bool,
+        ) -> u8;
+        fn set_te(&self, enable: bool);
+        fn is_te_enabled(&self) -> bool;
+        fn set_re(&self, enable: bool);
+        fn is_re_enabled(&self) -> bool;
+        fn set_tx_event(&self, event: TxEvent, enable: bool);
+        fn is_tx_event_enabled(&self, event: TxEvent) -> bool;
+        fn set_rx_event(&self, event: RxEvent, enable: bool);
+        fn is_rx_event_enabled(&self, event: RxEvent) -> bool;
+        fn set_dmat(&self, enable: bool);
+        fn set_dmar(&self, enable: bool);
+        fn read_cr3_sync(&self);
+        fn clear_tccf(&self);
+        fn clear_orecf(&self);
+        fn clear_idlecf(&self);
+        fn clear_pecf(&self);
+        fn clear_rx_frame_errors(&self);
+        fn clear_all_rx_errors(&self);
+        fn clear_multibuffer_errors(&self);
+        fn send_break(&self);
+        fn flush_rx(&self);
+    }
+
+    pub trait Instance: Deref<Target = Self::Regs> + ResetEnable {
+        type Regs: UsartRegs;
+
         const TX_REQUEST: Request;
         const RX_REQUEST: Request;
 
-        fn ptr() -> *const RegisterBlock;
+        fn ptr() -> *const Self::Regs;
         fn select_pclk(_rcc: &mut Rcc) {}
     }
 
-    pub trait FullInstance: Instance {
+    pub trait FullInstance: Instance<Regs = FullRegisterBlock> {
         fn resolve_clock(clock: super::UsartClock, rcc: &Rcc) -> super::HertzU32;
         fn apply_clock(clock: super::UsartClock, rcc: &mut Rcc);
     }
@@ -509,77 +570,320 @@ impl<U> sealed::RxPin<U> for NoRx {
 }
 impl<U> RxPin<U> for NoRx {}
 
-// The pinned `stm32g0` PAC names identical ISR/ICR bit positions differently between
-// `stm32g071` (`txe`/`rxne`/`nf`/`ncf`) and `stm32g0b1` (`txfnf`/`rxfne`/`ne`/`necf`).
-#[inline(always)]
-fn is_tx_ready_isr(status: &isr::R) -> bool {
-    #[cfg(feature = "stm32g071")]
-    {
-        status.txe().is_not_full()
-    }
-    #[cfg(feature = "stm32g0b1")]
-    {
-        status.txfnf().is_not_full()
-    }
+macro_rules! impl_usart_regs {
+    ($RB:ty, tx: $tx:ident, rx: $rx:ident, tier: $tier:ident) => {
+        impl sealed::UsartRegs for $RB {
+            #[inline(always)]
+            fn brr(&self) -> &BRR {
+                Self::brr(self)
+            }
+
+            #[inline(always)]
+            fn rdr(&self) -> &RDR {
+                Self::rdr(self)
+            }
+
+            #[inline(always)]
+            fn tdr(&self) -> &TDR {
+                Self::tdr(self)
+            }
+
+            #[inline(always)]
+            fn isr_flags(&self) -> sealed::IsrFlags {
+                let status = self.isr().read();
+                sealed::IsrFlags {
+                    tx_ready: status.$tx().is_not_full(),
+                    rx_ready: status.$rx().is_data_ready(),
+                    tc: status.tc().is_tx_complete(),
+                    idle: status.idle().is_idle(),
+                    ore: status.ore().is_overrun(),
+                    fe: status.fe().is_error(),
+                    pe: status.pe().is_error(),
+                    ne: status.ne().is_noise(),
+                }
+            }
+
+            fn configure_basic(
+                &self,
+                config: &Config,
+                brr: u16,
+                enable_te: bool,
+                enable_re: bool,
+            ) -> u8 {
+                let (m1, m0, rx_mask) = encode_frame_bits(config.data_bits, config.parity);
+
+                self.cr1().write(|w| {
+                    let w = w.m1().variant(m1).m0().variant(m0);
+                    let w = match config.parity {
+                        Parity::None => w.pce().disabled(),
+                        Parity::Even => w.pce().enabled().ps().even(),
+                        Parity::Odd => w.pce().enabled().ps().odd(),
+                    };
+                    let w = match config.oversampling {
+                        Oversampling::By16 => w.over8().oversampling16(),
+                        Oversampling::By8 => w.over8().oversampling8(),
+                    };
+                    impl_usart_regs!(@disable_fifo w, $tier)
+                });
+
+                self.cr2().write(|w| {
+                    let w = match config.stop_bits {
+                        StopBits::Stop1 => w.stop().stop1(),
+                        StopBits::Stop2 => w.stop().stop2(),
+                    };
+                    let w = match config.bit_order {
+                        BitOrder::LsbFirst => w.msbfirst().lsb(),
+                        BitOrder::MsbFirst => w.msbfirst().msb(),
+                    };
+                    w.swap()
+                        .bit(config.swap_tx_rx)
+                        .txinv()
+                        .bit(config.invert_tx)
+                        .rxinv()
+                        .bit(config.invert_rx)
+                        .datainv()
+                        .bit(config.invert_data)
+                });
+
+                self.cr3().write(|w| {
+                    let w = if config.one_bit_sampling {
+                        w.onebit().sample1()
+                    } else {
+                        w.onebit().sample3()
+                    };
+                    let w = if config.overrun_detection {
+                        w.ovrdis().enabled()
+                    } else {
+                        w.ovrdis().disabled()
+                    };
+                    if config.dma_disable_on_rx_error {
+                        w.ddre().disabled()
+                    } else {
+                        w.ddre().not_disabled()
+                    }
+                });
+
+                self.brr().write(|w| w.brr().set(brr));
+                self.cr1().modify(|_, w| w.ue().enabled());
+                if enable_te || enable_re {
+                    self.cr1().modify(|_, w| {
+                        let w = if enable_te { w.te().enabled() } else { w };
+                        if enable_re { w.re().enabled() } else { w }
+                    });
+                }
+
+                rx_mask
+            }
+
+            #[inline(always)]
+            fn set_te(&self, enable: bool) {
+                critical_section::with(|_| {
+                    self.cr1().modify(|_, w| {
+                        if enable {
+                            w.te().enabled()
+                        } else {
+                            w.te().disabled()
+                        }
+                    });
+                });
+            }
+
+            #[inline(always)]
+            fn is_te_enabled(&self) -> bool {
+                self.cr1().read().te().is_enabled()
+            }
+
+            #[inline(always)]
+            fn set_re(&self, enable: bool) {
+                critical_section::with(|_| {
+                    self.cr1().modify(|_, w| {
+                        if enable {
+                            w.re().enabled()
+                        } else {
+                            w.re().disabled()
+                        }
+                    });
+                });
+            }
+
+            #[inline(always)]
+            fn is_re_enabled(&self) -> bool {
+                self.cr1().read().re().is_enabled()
+            }
+
+            #[inline(always)]
+            fn set_tx_event(&self, event: TxEvent, enable: bool) {
+                critical_section::with(|_| {
+                    self.cr1().modify(|_, w| match event {
+                        TxEvent::TxEmpty => {
+                            if enable {
+                                w.txeie().enabled()
+                            } else {
+                                w.txeie().disabled()
+                            }
+                        }
+                        TxEvent::TransferComplete => {
+                            if enable {
+                                w.tcie().enabled()
+                            } else {
+                                w.tcie().disabled()
+                            }
+                        }
+                    });
+                });
+            }
+
+            #[inline(always)]
+            fn is_tx_event_enabled(&self, event: TxEvent) -> bool {
+                let cr1 = self.cr1().read();
+                match event {
+                    TxEvent::TxEmpty => cr1.txeie().is_enabled(),
+                    TxEvent::TransferComplete => cr1.tcie().is_enabled(),
+                }
+            }
+
+            #[inline(always)]
+            fn set_rx_event(&self, event: RxEvent, enable: bool) {
+                critical_section::with(|_| match event {
+                    RxEvent::RxNotEmpty => {
+                        self.cr1().modify(|_, w| {
+                            if enable {
+                                w.rxneie().enabled()
+                            } else {
+                                w.rxneie().disabled()
+                            }
+                        });
+                    }
+                    RxEvent::Idle => {
+                        self.cr1().modify(|_, w| {
+                            if enable {
+                                w.idleie().enabled()
+                            } else {
+                                w.idleie().disabled()
+                            }
+                        });
+                    }
+                    RxEvent::ParityError => {
+                        self.cr1().modify(|_, w| {
+                            if enable {
+                                w.peie().enabled()
+                            } else {
+                                w.peie().disabled()
+                            }
+                        });
+                    }
+                    RxEvent::Error => {
+                        self.cr3().modify(|_, w| {
+                            if enable {
+                                w.eie().enabled()
+                            } else {
+                                w.eie().disabled()
+                            }
+                        });
+                    }
+                });
+            }
+
+            #[inline(always)]
+            fn is_rx_event_enabled(&self, event: RxEvent) -> bool {
+                match event {
+                    RxEvent::RxNotEmpty => self.cr1().read().rxneie().is_enabled(),
+                    RxEvent::Idle => self.cr1().read().idleie().is_enabled(),
+                    RxEvent::ParityError => self.cr1().read().peie().is_enabled(),
+                    RxEvent::Error => self.cr3().read().eie().is_enabled(),
+                }
+            }
+
+            #[inline(always)]
+            fn set_dmat(&self, enable: bool) {
+                critical_section::with(|_| {
+                    self.cr3().modify(|_, w| {
+                        if enable {
+                            w.dmat().enabled()
+                        } else {
+                            w.dmat().disabled()
+                        }
+                    });
+                });
+            }
+
+            #[inline(always)]
+            fn set_dmar(&self, enable: bool) {
+                critical_section::with(|_| {
+                    self.cr3().modify(|_, w| {
+                        if enable {
+                            w.dmar().enabled()
+                        } else {
+                            w.dmar().disabled()
+                        }
+                    });
+                });
+            }
+
+            #[inline(always)]
+            fn read_cr3_sync(&self) {
+                let _ = self.cr3().read();
+            }
+
+            #[inline(always)]
+            fn clear_tccf(&self) {
+                self.icr().write(|w| w.tccf().clear());
+            }
+
+            #[inline(always)]
+            fn clear_orecf(&self) {
+                self.icr().write(|w| w.orecf().clear());
+            }
+
+            #[inline(always)]
+            fn clear_idlecf(&self) {
+                self.icr().write(|w| w.idlecf().clear());
+            }
+
+            #[inline(always)]
+            fn clear_pecf(&self) {
+                self.icr().write(|w| w.pecf().clear());
+            }
+
+            #[inline(always)]
+            fn clear_rx_frame_errors(&self) {
+                self.icr()
+                    .write(|w| w.fecf().clear().pecf().clear().necf().clear());
+            }
+
+            #[inline(always)]
+            fn clear_all_rx_errors(&self) {
+                self.icr()
+                    .write(|w| w.orecf().clear().fecf().clear().pecf().clear().necf().clear());
+            }
+
+            #[inline(always)]
+            fn clear_multibuffer_errors(&self) {
+                self.icr()
+                    .write(|w| w.orecf().clear().fecf().clear().necf().clear());
+            }
+
+            #[inline(always)]
+            fn send_break(&self) {
+                self.rqr().write(|w| w.sbkrq().break_());
+            }
+
+            #[inline(always)]
+            fn flush_rx(&self) {
+                self.rqr().write(|w| w.rxfrq().discard());
+            }
+        }
+    };
+    (@disable_fifo $w:ident, full) => {
+        $w.fifoen().disabled()
+    };
+    (@disable_fifo $w:ident, basic) => {
+        $w
+    };
 }
 
-#[inline(always)]
-fn is_rx_ready_isr(status: &isr::R) -> bool {
-    #[cfg(feature = "stm32g071")]
-    {
-        status.rxne().is_data_ready()
-    }
-    #[cfg(feature = "stm32g0b1")]
-    {
-        status.rxfne().is_data_ready()
-    }
-}
-
-#[inline(always)]
-fn is_noise_isr(status: &isr::R) -> bool {
-    #[cfg(feature = "stm32g071")]
-    {
-        status.nf().is_noise()
-    }
-    #[cfg(feature = "stm32g0b1")]
-    {
-        status.ne().is_noise()
-    }
-}
-
-#[inline(always)]
-fn clear_noise_icr(w: &mut crate::pac::usart1::icr::W) -> &mut crate::pac::usart1::icr::W {
-    #[cfg(feature = "stm32g071")]
-    {
-        w.ncf().clear()
-    }
-    #[cfg(feature = "stm32g0b1")]
-    {
-        w.necf().clear()
-    }
-}
-
-#[inline(always)]
-fn clear_rx_frame_errors(icr: &ICR) {
-    icr.write(|w| clear_noise_icr(w.fecf().clear().pecf().clear()));
-}
-
-#[inline(always)]
-fn clear_all_rx_errors(icr: &ICR) {
-    icr.write(|w| clear_noise_icr(w.orecf().clear().fecf().clear().pecf().clear()));
-}
-
-#[inline(always)]
-fn clear_multibuffer_errors(icr: &ICR) {
-    icr.write(|w| clear_noise_icr(w.orecf().clear().fecf().clear()));
-}
-
-#[inline(always)]
-fn has_immediate_rx_error_isr(status: &isr::R) -> bool {
-    status.ore().is_overrun()
-        || (is_rx_ready_isr(status)
-            && (status.fe().is_error() || status.pe().is_error() || is_noise_isr(status)))
-}
+impl_usart_regs!(FullRegisterBlock, tx: txfnf, rx: rxfne, tier: full);
+impl_usart_regs!(BasicRegisterBlock, tx: txe, rx: rxne, tier: basic);
 
 #[inline(always)]
 fn data_sync_barrier() {
@@ -604,15 +908,11 @@ const PRESCALERS: [(PRESCALER, u32); 12] = [
     (PRESCALER::Div256, 256),
 ];
 
-/// Computes `(USART_PRESC, USART_BRR)` for `baudrate` from `kernel_clk` (RM0444 §33.5.7).
-///
-/// Picks the smallest allowed prescaler (`Div1` when `allow_prescaler` is `false`) whose
-/// rounded `USARTDIV` satisfies `16 <= USARTDIV <= 65535`.
-fn compute_baud(
+fn compute_baud_candidates(
     kernel_clk: HertzU32,
     baudrate: u32,
     oversampling: Oversampling,
-    allow_prescaler: bool,
+    candidates: &[(PRESCALER, u32)],
 ) -> Result<(PRESCALER, u16), ConfigError> {
     if baudrate == 0 {
         return Err(ConfigError::ZeroBaudRate);
@@ -621,12 +921,6 @@ fn compute_baud(
     let num = match oversampling {
         Oversampling::By16 => u64::from(kernel_clk.to_Hz()),
         Oversampling::By8 => u64::from(kernel_clk.to_Hz()) * 2,
-    };
-
-    let candidates = if allow_prescaler {
-        &PRESCALERS[..]
-    } else {
-        &PRESCALERS[..1]
     };
 
     for &(prescaler, div) in candidates {
@@ -647,6 +941,29 @@ fn compute_baud(
     }
 
     Err(ConfigError::BaudRateOutOfRange)
+}
+
+/// Computes `USART_BRR` for `baudrate` from `kernel_clk` assuming no input prescaler (`Div1`,
+/// RM0444 §33.5.7).
+fn compute_brr_div1(
+    kernel_clk: HertzU32,
+    baudrate: u32,
+    oversampling: Oversampling,
+) -> Result<u16, ConfigError> {
+    compute_baud_candidates(kernel_clk, baudrate, oversampling, &PRESCALERS[..1])
+        .map(|(_, brr)| brr)
+}
+
+/// Computes `(USART_PRESC, USART_BRR)` for `baudrate` from `kernel_clk` (RM0444 §33.5.7).
+///
+/// Picks the smallest prescaler in `USART_PRESC` whose rounded `USARTDIV` satisfies
+/// `16 <= USARTDIV <= 65535`.
+fn compute_baud(
+    kernel_clk: HertzU32,
+    baudrate: u32,
+    oversampling: Oversampling,
+) -> Result<(PRESCALER, u16), ConfigError> {
+    compute_baud_candidates(kernel_clk, baudrate, oversampling, &PRESCALERS)
 }
 
 /// Returns `(M1, M0, rx_mask)` for payload width `data_bits` and `parity` (RM0444 §33.5.12).
@@ -682,16 +999,19 @@ fn resolve_directions(
     Ok((has_tx && config.tx_enabled, has_rx && config.rx_enabled))
 }
 
-struct InitParams {
+struct FullInitParams {
     prescaler: PRESCALER,
     brr: u16,
     fifo: Option<FifoConfig>,
-    enable_presc: bool,
     enable_te: bool,
     enable_re: bool,
 }
 
-fn configure_registers(rb: &RegisterBlock, config: &Config, params: &InitParams) -> u8 {
+fn configure_full_registers(
+    rb: &FullRegisterBlock,
+    config: &Config,
+    params: &FullInitParams,
+) -> u8 {
     let (m1, m0, rx_mask) = encode_frame_bits(config.data_bits, config.parity);
 
     rb.cr1().write(|w| {
@@ -757,10 +1077,8 @@ fn configure_registers(rb: &RegisterBlock, config: &Config, params: &InitParams)
         }
     });
 
-    if params.enable_presc {
-        rb.presc()
-            .write(|w| w.prescaler().variant(params.prescaler));
-    }
+    rb.presc()
+        .write(|w| w.prescaler().variant(params.prescaler));
 
     rb.brr().write(|w| w.brr().set(params.brr));
     rb.cr1().modify(|_, w| w.ue().enabled());
@@ -817,14 +1135,12 @@ pub trait FullUsartExt: FullInstance + Sized {
         RX: RxPin<Self>;
 }
 
-fn init_usart<U: Instance, TX: TxPin<U>, RX: RxPin<U>>(
-    usart: &U,
+fn init_pins<U: Instance, TX: TxPin<U>, RX: RxPin<U>>(
     mut tx: TX,
     mut rx: RX,
     config: &Config,
-    params: &InitParams,
     rcc: &mut Rcc,
-) -> Usart<U> {
+) {
     U::enable(rcc);
     U::reset(rcc);
 
@@ -835,18 +1151,6 @@ fn init_usart<U: Instance, TX: TxPin<U>, RX: RxPin<U>>(
     } else {
         tx.setup(config.tx_speed, Pull::Floating);
         rx.setup(Speed::LowSpeed, config.rx_pull);
-    }
-
-    let rx_mask = configure_registers(usart, config, params);
-
-    Usart {
-        tx: Tx {
-            _usart: PhantomData,
-        },
-        rx: Rx {
-            _usart: PhantomData,
-            rx_mask,
-        },
     }
 }
 
@@ -862,19 +1166,22 @@ impl<U: Instance> UsartExt for U {
         TX: TxPin<Self>,
         RX: RxPin<Self>,
     {
+        use sealed::UsartRegs as _;
+
         let (enable_te, enable_re) = resolve_directions(TX::IS_PRESENT, RX::IS_PRESENT, config)?;
-        let (prescaler, brr) =
-            compute_baud(rcc.pclk(), config.baudrate, config.oversampling, false)?;
+        let brr = compute_brr_div1(rcc.pclk(), config.baudrate, config.oversampling)?;
         Self::select_pclk(rcc);
-        let params = InitParams {
-            prescaler,
-            brr,
-            fifo: None,
-            enable_presc: false,
-            enable_te,
-            enable_re,
-        };
-        Ok(init_usart(&self, tx, rx, config, &params, rcc))
+        init_pins::<Self, TX, RX>(tx, rx, config, rcc);
+        let rx_mask = self.configure_basic(config, brr, enable_te, enable_re);
+        Ok(Usart {
+            tx: Tx {
+                _usart: PhantomData,
+            },
+            rx: Rx {
+                _usart: PhantomData,
+                rx_mask,
+            },
+        })
     }
 }
 
@@ -894,17 +1201,26 @@ impl<U: FullInstance> FullUsartExt for U {
     {
         let (enable_te, enable_re) = resolve_directions(TX::IS_PRESENT, RX::IS_PRESENT, config)?;
         let ker_clk = Self::resolve_clock(clock, rcc);
-        let (prescaler, brr) = compute_baud(ker_clk, config.baudrate, config.oversampling, true)?;
+        let (prescaler, brr) = compute_baud(ker_clk, config.baudrate, config.oversampling)?;
         Self::apply_clock(clock, rcc);
-        let params = InitParams {
+        init_pins::<Self, TX, RX>(tx, rx, config, rcc);
+        let params = FullInitParams {
             prescaler,
             brr,
             fifo,
-            enable_presc: true,
             enable_te,
             enable_re,
         };
-        Ok(init_usart(&self, tx, rx, config, &params, rcc))
+        let rx_mask = configure_full_registers(&self, config, &params);
+        Ok(Usart {
+            tx: Tx {
+                _usart: PhantomData,
+            },
+            rx: Rx {
+                _usart: PhantomData,
+                rx_mask,
+            },
+        })
     }
 }
 
@@ -954,8 +1270,8 @@ impl<U> Usart<U> {
 
 // Register-level helpers extracted for host unit testing.
 
-fn try_write_reg(rb: &RegisterBlock, byte: u8) -> bool {
-    if is_tx_ready_isr(&rb.isr().read()) {
+fn try_write_reg<R: sealed::UsartRegs>(rb: &R, byte: u8) -> bool {
+    if rb.isr_flags().tx_ready {
         rb.tdr().write(|w| w.tdr().set(u16::from(byte)));
         true
     } else {
@@ -963,12 +1279,12 @@ fn try_write_reg(rb: &RegisterBlock, byte: u8) -> bool {
     }
 }
 
-fn write_byte_reg(rb: &RegisterBlock, byte: u8) {
-    while !is_tx_ready_isr(&rb.isr().read()) {}
+fn write_byte_reg<R: sealed::UsartRegs>(rb: &R, byte: u8) {
+    while !rb.isr_flags().tx_ready {}
     rb.tdr().write(|w| w.tdr().set(u16::from(byte)));
 }
 
-fn write_slice_reg(rb: &RegisterBlock, buf: &[u8]) -> usize {
+fn write_slice_reg<R: sealed::UsartRegs>(rb: &R, buf: &[u8]) -> usize {
     let Some((&first, rest)) = buf.split_first() else {
         return 0;
     };
@@ -983,30 +1299,27 @@ fn write_slice_reg(rb: &RegisterBlock, buf: &[u8]) -> usize {
     written
 }
 
-fn flush_reg(rb: &RegisterBlock) {
-    while rb.isr().read().tc().is_tx_not_complete() {}
+fn flush_reg<R: sealed::UsartRegs>(rb: &R) {
+    while !rb.isr_flags().tc {}
 }
 
-fn try_read_reg(rb: &RegisterBlock, rx_mask: u8) -> Result<Option<u8>, Error> {
-    let status = rb.isr().read();
+fn try_read_reg<R: sealed::UsartRegs>(rb: &R, rx_mask: u8) -> Result<Option<u8>, Error> {
+    let status = rb.isr_flags();
     // Clear ORE without discarding buffered RDR/RXFIFO bytes (RM0444 §33.5.6).
-    if status.ore().is_overrun() {
-        rb.icr().write(|w| w.orecf().clear());
+    if status.ore {
+        rb.clear_orecf();
         return Err(Error::Overrun);
     }
-    if !is_rx_ready_isr(&status) {
+    if !status.rx_ready {
         return Ok(None);
     }
-    let framing = status.fe().is_error();
-    let parity = status.pe().is_error();
-    let noise = is_noise_isr(&status);
-    if framing || parity || noise {
-        clear_rx_frame_errors(rb.icr());
+    if status.fe || status.pe || status.ne {
+        rb.clear_rx_frame_errors();
         let _ = rb.rdr().read();
-        if framing {
+        if status.fe {
             return Err(Error::Framing);
         }
-        if parity {
+        if status.pe {
             return Err(Error::Parity);
         }
         return Err(Error::Noise);
@@ -1014,7 +1327,7 @@ fn try_read_reg(rb: &RegisterBlock, rx_mask: u8) -> Result<Option<u8>, Error> {
     Ok(Some((rb.rdr().read().rdr().bits() as u8) & rx_mask))
 }
 
-fn read_byte_reg(rb: &RegisterBlock, rx_mask: u8) -> Result<u8, Error> {
+fn read_byte_reg<R: sealed::UsartRegs>(rb: &R, rx_mask: u8) -> Result<u8, Error> {
     loop {
         if let Some(byte) = try_read_reg(rb, rx_mask)? {
             return Ok(byte);
@@ -1022,16 +1335,20 @@ fn read_byte_reg(rb: &RegisterBlock, rx_mask: u8) -> Result<u8, Error> {
     }
 }
 
-fn read_slice_reg(rb: &RegisterBlock, rx_mask: u8, buf: &mut [u8]) -> Result<usize, Error> {
+fn read_slice_reg<R: sealed::UsartRegs>(
+    rb: &R,
+    rx_mask: u8,
+    buf: &mut [u8],
+) -> Result<usize, Error> {
     let Some((first, rest)) = buf.split_first_mut() else {
         return Ok(0);
     };
     *first = read_byte_reg(rb, rx_mask)?;
     let mut read = 1;
     for slot in rest {
-        let status = rb.isr().read();
+        let status = rb.isr_flags();
         // Stop before a pending error so it is reported in order on the next call.
-        if !is_rx_ready_isr(&status) || has_immediate_rx_error_isr(&status) {
+        if !status.rx_ready || status.has_immediate_rx_error() {
             break;
         }
         *slot = (rb.rdr().read().rdr().bits() as u8) & rx_mask;
@@ -1040,44 +1357,23 @@ fn read_slice_reg(rb: &RegisterBlock, rx_mask: u8, buf: &mut [u8]) -> Result<usi
     Ok(read)
 }
 
-fn tx_listen_reg(rb: &RegisterBlock, event: TxEvent, enable: bool) {
-    critical_section::with(|_| {
-        rb.cr1().modify(|_, w| match event {
-            TxEvent::TxEmpty => {
-                if enable {
-                    w.txeie().enabled()
-                } else {
-                    w.txeie().disabled()
-                }
-            }
-            TxEvent::TransferComplete => {
-                if enable {
-                    w.tcie().enabled()
-                } else {
-                    w.tcie().disabled()
-                }
-            }
-        });
-    });
+fn tx_listen_reg<R: sealed::UsartRegs>(rb: &R, event: TxEvent, enable: bool) {
+    rb.set_tx_event(event, enable);
 }
 
-fn tx_is_listening_reg(rb: &RegisterBlock, event: TxEvent) -> bool {
-    let cr1 = rb.cr1().read();
+fn tx_is_listening_reg<R: sealed::UsartRegs>(rb: &R, event: TxEvent) -> bool {
+    rb.is_tx_event_enabled(event)
+}
+
+fn tx_is_pending_reg<R: sealed::UsartRegs>(rb: &R, event: TxEvent) -> bool {
+    let status = rb.isr_flags();
     match event {
-        TxEvent::TxEmpty => cr1.txeie().is_enabled(),
-        TxEvent::TransferComplete => cr1.tcie().is_enabled(),
+        TxEvent::TxEmpty => status.tx_ready,
+        TxEvent::TransferComplete => status.tc,
     }
 }
 
-fn tx_is_pending_reg(rb: &RegisterBlock, event: TxEvent) -> bool {
-    let status = rb.isr().read();
-    match event {
-        TxEvent::TxEmpty => is_tx_ready_isr(&status),
-        TxEvent::TransferComplete => status.tc().is_tx_complete(),
-    }
-}
-
-fn tx_fifo_listen_reg(rb: &RegisterBlock, event: TxFifoEvent, enable: bool) {
+fn tx_fifo_listen_reg(rb: &FullRegisterBlock, event: TxFifoEvent, enable: bool) {
     critical_section::with(|_| match event {
         TxFifoEvent::Empty => {
             rb.cr1().modify(|_, w| {
@@ -1100,14 +1396,14 @@ fn tx_fifo_listen_reg(rb: &RegisterBlock, event: TxFifoEvent, enable: bool) {
     });
 }
 
-fn tx_fifo_is_listening_reg(rb: &RegisterBlock, event: TxFifoEvent) -> bool {
+fn tx_fifo_is_listening_reg(rb: &FullRegisterBlock, event: TxFifoEvent) -> bool {
     match event {
         TxFifoEvent::Empty => rb.cr1().read().txfeie().is_enabled(),
         TxFifoEvent::Threshold => rb.cr3().read().txftie().is_enabled(),
     }
 }
 
-fn tx_fifo_is_pending_reg(rb: &RegisterBlock, event: TxFifoEvent) -> bool {
+fn tx_fifo_is_pending_reg(rb: &FullRegisterBlock, event: TxFifoEvent) -> bool {
     let status = rb.isr().read();
     match event {
         TxFifoEvent::Empty => status.txfe().is_empty(),
@@ -1115,84 +1411,34 @@ fn tx_fifo_is_pending_reg(rb: &RegisterBlock, event: TxFifoEvent) -> bool {
     }
 }
 
-fn rx_listen_reg(rb: &RegisterBlock, event: RxEvent, enable: bool) {
-    critical_section::with(|_| match event {
-        RxEvent::RxNotEmpty => {
-            rb.cr1().modify(|_, w| {
-                if enable {
-                    w.rxneie().enabled()
-                } else {
-                    w.rxneie().disabled()
-                }
-            });
-        }
-        RxEvent::Idle => {
-            rb.cr1().modify(|_, w| {
-                if enable {
-                    w.idleie().enabled()
-                } else {
-                    w.idleie().disabled()
-                }
-            });
-        }
-        RxEvent::ParityError => {
-            rb.cr1().modify(|_, w| {
-                if enable {
-                    w.peie().enabled()
-                } else {
-                    w.peie().disabled()
-                }
-            });
-        }
-        RxEvent::Error => {
-            rb.cr3().modify(|_, w| {
-                if enable {
-                    w.eie().enabled()
-                } else {
-                    w.eie().disabled()
-                }
-            });
-        }
-    });
+fn rx_listen_reg<R: sealed::UsartRegs>(rb: &R, event: RxEvent, enable: bool) {
+    rb.set_rx_event(event, enable);
 }
 
-fn rx_is_listening_reg(rb: &RegisterBlock, event: RxEvent) -> bool {
+fn rx_is_listening_reg<R: sealed::UsartRegs>(rb: &R, event: RxEvent) -> bool {
+    rb.is_rx_event_enabled(event)
+}
+
+fn rx_is_pending_reg<R: sealed::UsartRegs>(rb: &R, event: RxEvent) -> bool {
+    let status = rb.isr_flags();
     match event {
-        RxEvent::RxNotEmpty => rb.cr1().read().rxneie().is_enabled(),
-        RxEvent::Idle => rb.cr1().read().idleie().is_enabled(),
-        RxEvent::ParityError => rb.cr1().read().peie().is_enabled(),
-        RxEvent::Error => rb.cr3().read().eie().is_enabled(),
+        RxEvent::RxNotEmpty => status.rx_ready,
+        RxEvent::Idle => status.idle,
+        RxEvent::ParityError => status.pe,
+        RxEvent::Error => status.ore || status.fe || status.ne,
     }
 }
 
-fn rx_is_pending_reg(rb: &RegisterBlock, event: RxEvent) -> bool {
-    let status = rb.isr().read();
-    match event {
-        RxEvent::RxNotEmpty => is_rx_ready_isr(&status),
-        RxEvent::Idle => status.idle().is_idle(),
-        RxEvent::ParityError => status.pe().is_error(),
-        RxEvent::Error => {
-            status.ore().is_overrun() || status.fe().is_error() || is_noise_isr(&status)
-        }
-    }
-}
-
-fn rx_unpend_reg(rb: &RegisterBlock, event: RxEvent) {
+fn rx_unpend_reg<R: sealed::UsartRegs>(rb: &R, event: RxEvent) {
     match event {
         RxEvent::RxNotEmpty => {}
-        RxEvent::Idle => {
-            rb.icr().write(|w| w.idlecf().clear());
-        }
-        RxEvent::ParityError => {
-            rb.icr().write(|w| w.pecf().clear());
-        }
-        RxEvent::Error => {
-            clear_multibuffer_errors(rb.icr());
-        }
+        RxEvent::Idle => rb.clear_idlecf(),
+        RxEvent::ParityError => rb.clear_pecf(),
+        RxEvent::Error => rb.clear_multibuffer_errors(),
     }
 }
 
-fn rx_fifo_listen_reg(rb: &RegisterBlock, event: RxFifoEvent, enable: bool) {
+fn rx_fifo_listen_reg(rb: &FullRegisterBlock, event: RxFifoEvent, enable: bool) {
     critical_section::with(|_| match event {
         RxFifoEvent::Threshold => {
             rb.cr3().modify(|_, w| {
@@ -1215,14 +1461,14 @@ fn rx_fifo_listen_reg(rb: &RegisterBlock, event: RxFifoEvent, enable: bool) {
     });
 }
 
-fn rx_fifo_is_listening_reg(rb: &RegisterBlock, event: RxFifoEvent) -> bool {
+fn rx_fifo_is_listening_reg(rb: &FullRegisterBlock, event: RxFifoEvent) -> bool {
     match event {
         RxFifoEvent::Threshold => rb.cr3().read().rxftie().is_enabled(),
         RxFifoEvent::Full => rb.cr1().read().rxffie().is_enabled(),
     }
 }
 
-fn rx_fifo_is_pending_reg(rb: &RegisterBlock, event: RxFifoEvent) -> bool {
+fn rx_fifo_is_pending_reg(rb: &FullRegisterBlock, event: RxFifoEvent) -> bool {
     let status = rb.isr().read();
     match event {
         RxFifoEvent::Threshold => status.rxft().is_reached(),
@@ -1232,7 +1478,7 @@ fn rx_fifo_is_pending_reg(rb: &RegisterBlock, event: RxFifoEvent) -> bool {
 
 impl<U: Instance> Tx<U> {
     #[allow(unsafe_code)]
-    fn rb(&self) -> &RegisterBlock {
+    fn rb(&self) -> &U::Regs {
         // SAFETY: Constructing `Tx<U>` consumes the unique `U` peripheral token; shared
         // `CR1`/`CR3` read-modify-write updates are serialized inside `critical_section::with`.
         unsafe { &*U::ptr() }
@@ -1240,33 +1486,37 @@ impl<U: Instance> Tx<U> {
 
     /// Enables the transmitter (`USART_CR1.TE = 1`), sending an idle preamble frame.
     pub fn enable(&mut self) {
-        let rb = self.rb();
-        critical_section::with(|_| rb.cr1().modify(|_, w| w.te().enabled()));
+        use sealed::UsartRegs as _;
+        self.rb().set_te(true);
     }
 
     /// Waits for any in-flight transmission to complete (`TC = 1`) and disables the transmitter
     /// (`USART_CR1.TE = 0`) so active frames are not corrupted (RM0444 §33.5.5).
     pub fn disable(&mut self) {
+        use sealed::UsartRegs as _;
         let rb = self.rb();
-        if rb.cr1().read().te().is_enabled() {
+        if rb.is_te_enabled() {
             flush_reg(rb);
         }
-        critical_section::with(|_| rb.cr1().modify(|_, w| w.te().disabled()));
+        rb.set_te(false);
     }
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.rb().cr1().read().te().is_enabled()
+        use sealed::UsartRegs as _;
+        self.rb().is_te_enabled()
     }
 
     #[must_use]
     pub fn is_tx_ready(&self) -> bool {
-        is_tx_ready_isr(&self.rb().isr().read())
+        use sealed::UsartRegs as _;
+        self.rb().isr_flags().tx_ready
     }
 
     #[must_use]
     pub fn is_tx_complete(&self) -> bool {
-        self.rb().isr().read().tc().is_tx_complete()
+        use sealed::UsartRegs as _;
+        self.rb().isr_flags().tc
     }
 
     /// Writes `byte` to `USART_TDR` immediately if ready, returning `false` otherwise.
@@ -1293,7 +1543,8 @@ impl<U: Instance> Tx<U> {
 
     /// Queues a break character (`USART_RQR.SBKRQ = 1`).
     pub fn send_break(&mut self) {
-        self.rb().rqr().write(|w| w.sbkrq().break_());
+        use sealed::UsartRegs as _;
+        self.rb().send_break();
     }
 
     pub fn listen(&mut self, event: TxEvent) {
@@ -1318,8 +1569,9 @@ impl<U: Instance> Tx<U> {
     ///
     /// No-ops for [`TxEvent::TxEmpty`], which clears only when writing `USART_TDR`.
     pub fn unpend(&mut self, event: TxEvent) {
+        use sealed::UsartRegs as _;
         if event == TxEvent::TransferComplete {
-            self.rb().icr().write(|w| w.tccf().clear());
+            self.rb().clear_tccf();
         }
     }
 }
@@ -1351,7 +1603,7 @@ impl<U: FullInstance> Tx<U> {
 
 impl<U: Instance> Rx<U> {
     #[allow(unsafe_code)]
-    fn rb(&self) -> &RegisterBlock {
+    fn rb(&self) -> &U::Regs {
         // SAFETY: Constructing `Rx<U>` consumes the unique `U` peripheral token; shared
         // `CR1`/`CR3` read-modify-write updates are serialized inside `critical_section::with`.
         unsafe { &*U::ptr() }
@@ -1359,24 +1611,26 @@ impl<U: Instance> Rx<U> {
 
     /// Enables the receiver (`USART_CR1.RE = 1`).
     pub fn enable(&mut self) {
-        let rb = self.rb();
-        critical_section::with(|_| rb.cr1().modify(|_, w| w.re().enabled()));
+        use sealed::UsartRegs as _;
+        self.rb().set_re(true);
     }
 
     /// Disables the receiver (`USART_CR1.RE = 0`).
     pub fn disable(&mut self) {
-        let rb = self.rb();
-        critical_section::with(|_| rb.cr1().modify(|_, w| w.re().disabled()));
+        use sealed::UsartRegs as _;
+        self.rb().set_re(false);
     }
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.rb().cr1().read().re().is_enabled()
+        use sealed::UsartRegs as _;
+        self.rb().is_re_enabled()
     }
 
     #[must_use]
     pub fn is_rx_ready(&self) -> bool {
-        is_rx_ready_isr(&self.rb().isr().read())
+        use sealed::UsartRegs as _;
+        self.rb().isr_flags().rx_ready
     }
 
     /// Reads one byte if available without blocking.
@@ -1403,12 +1657,14 @@ impl<U: Instance> Rx<U> {
 
     /// Clears `ORE`, `FE`, `NE`, and `PE` error flags in `USART_ICR`.
     pub fn clear_errors(&mut self) {
-        clear_all_rx_errors(self.rb().icr());
+        use sealed::UsartRegs as _;
+        self.rb().clear_all_rx_errors();
     }
 
     /// Discards the current entry in `USART_RDR` / head of `RXFIFO` (`USART_RQR.RXFRQ = 1`).
     pub fn flush_rx(&mut self) {
-        self.rb().rqr().write(|w| w.rxfrq().discard());
+        use sealed::UsartRegs as _;
+        self.rb().flush_rx();
     }
 
     pub fn listen(&mut self, event: RxEvent) {
@@ -1534,8 +1790,9 @@ impl<U: Instance> embedded_io::Read for Rx<U> {
 
 impl<U: Instance> embedded_io::ReadReady for Rx<U> {
     fn read_ready(&mut self) -> Result<bool, Self::Error> {
-        let status = self.rb().isr().read();
-        Ok(is_rx_ready_isr(&status) || has_immediate_rx_error_isr(&status))
+        use sealed::UsartRegs as _;
+        let status = self.rb().isr_flags();
+        Ok(status.rx_ready || status.has_immediate_rx_error())
     }
 }
 
@@ -1576,34 +1833,39 @@ impl<U: Instance> transfer_sealed::TxTarget<u8> for Tx<U> {
     const REQUEST: Request = U::TX_REQUEST;
 
     fn peripheral_address(&self) -> u32 {
+        use sealed::UsartRegs as _;
         self.rb().tdr().as_ptr() as u32
     }
 
     fn enable_tx_dma(&mut self) {
+        use sealed::UsartRegs as _;
         let rb = self.rb();
         // RM0444 §33.5.19 step 6: clear TC before enabling DMAT.
-        rb.icr().write(|w| w.tccf().clear());
-        critical_section::with(|_| rb.cr3().modify(|_, w| w.dmat().enabled()));
+        rb.clear_tccf();
+        rb.set_dmat(true);
     }
 
     fn disable_tx_dma(&mut self) {
+        use sealed::UsartRegs as _;
         let rb = self.rb();
-        critical_section::with(|_| rb.cr3().modify(|_, w| w.dmat().disabled()));
-        let _ = rb.cr3().read();
+        rb.set_dmat(false);
+        rb.read_cr3_sync();
         data_sync_barrier();
     }
 
     fn quiesce_tx_dma(&self) {
+        use sealed::UsartRegs as _;
         let rb = self.rb();
         for _ in 0..3 {
-            let _ = rb.cr3().read();
+            rb.read_cr3_sync();
         }
         data_sync_barrier();
     }
 
     fn wait_tx_idle(&self) {
+        use sealed::UsartRegs as _;
         let rb = self.rb();
-        if rb.cr1().read().te().is_enabled() {
+        if rb.is_te_enabled() {
             flush_reg(rb);
         }
     }
@@ -1615,18 +1877,20 @@ impl<U: Instance> transfer_sealed::RxTarget<u8> for Rx<U> {
     const REQUEST: Request = U::RX_REQUEST;
 
     fn peripheral_address(&self) -> u32 {
+        use sealed::UsartRegs as _;
         self.rb().rdr().as_ptr() as u32
     }
 
     fn enable_rx_dma(&mut self) {
-        let rb = self.rb();
-        critical_section::with(|_| rb.cr3().modify(|_, w| w.dmar().enabled()));
+        use sealed::UsartRegs as _;
+        self.rb().set_dmar(true);
     }
 
     fn disable_rx_dma(&mut self) {
+        use sealed::UsartRegs as _;
         let rb = self.rb();
-        critical_section::with(|_| rb.cr3().modify(|_, w| w.dmar().disabled()));
-        let _ = rb.cr3().read();
+        rb.set_dmar(false);
+        rb.read_cr3_sync();
         data_sync_barrier();
     }
 }
@@ -1636,10 +1900,12 @@ impl<U: Instance> dma::RxTarget<u8> for Rx<U> {}
 macro_rules! impl_usart_instance {
     ($USART:ident, $tx_req:ident, $rx_req:ident, full) => {
         impl sealed::Instance for $USART {
+            type Regs = FullRegisterBlock;
+
             const TX_REQUEST: Request = Request::$tx_req;
             const RX_REQUEST: Request = Request::$rx_req;
 
-            fn ptr() -> *const RegisterBlock {
+            fn ptr() -> *const FullRegisterBlock {
                 Self::ptr()
             }
 
@@ -1661,10 +1927,12 @@ macro_rules! impl_usart_instance {
     };
     ($USART:ident, $tx_req:ident, $rx_req:ident, basic) => {
         impl sealed::Instance for $USART {
+            type Regs = BasicRegisterBlock;
+
             const TX_REQUEST: Request = Request::$tx_req;
             const RX_REQUEST: Request = Request::$rx_req;
 
-            fn ptr() -> *const RegisterBlock {
+            fn ptr() -> *const BasicRegisterBlock {
                 Self::ptr()
             }
         }
@@ -1833,27 +2101,52 @@ mod test {
     const ISR_RXFT: u32 = 1 << 26;
     const ISR_TXFT: u32 = 1 << 27;
 
-    fn zeroed_rb() -> RegisterBlock {
+    fn zeroed_full_rb() -> FullRegisterBlock {
         // SAFETY: Host unit tests only access registers inside this stack-local struct.
-        unsafe { MaybeUninit::<RegisterBlock>::zeroed().assume_init() }
+        unsafe { MaybeUninit::<FullRegisterBlock>::zeroed().assume_init() }
     }
 
-    fn set_isr(rb: &RegisterBlock, val: u32) {
+    fn zeroed_basic_rb() -> BasicRegisterBlock {
+        // SAFETY: Host unit tests only access registers inside this stack-local struct.
+        unsafe { MaybeUninit::<BasicRegisterBlock>::zeroed().assume_init() }
+    }
+
+    fn set_isr(rb: &FullRegisterBlock, val: u32) {
         // SAFETY: Stack-local mock register block owned exclusively by the test.
         unsafe { core::ptr::write_volatile(rb.isr().as_ptr(), val) };
     }
 
-    fn set_rdr(rb: &RegisterBlock, val: u16) {
+    fn set_basic_isr(rb: &BasicRegisterBlock, val: u32) {
+        // SAFETY: Stack-local mock register block owned exclusively by the test.
+        unsafe { core::ptr::write_volatile(rb.isr().as_ptr(), val) };
+    }
+
+    fn set_rdr(rb: &FullRegisterBlock, val: u16) {
         // SAFETY: Stack-local mock register block owned exclusively by the test.
         unsafe { core::ptr::write_volatile(rb.rdr().as_ptr(), u32::from(val)) };
     }
 
-    fn read_icr(rb: &RegisterBlock) -> u32 {
+    fn set_basic_rdr(rb: &BasicRegisterBlock, val: u16) {
+        // SAFETY: Stack-local mock register block owned exclusively by the test.
+        unsafe { core::ptr::write_volatile(rb.rdr().as_ptr(), u32::from(val)) };
+    }
+
+    fn read_icr(rb: &FullRegisterBlock) -> u32 {
         // SAFETY: Stack-local mock register block owned exclusively by the test.
         unsafe { core::ptr::read_volatile(rb.icr().as_ptr()) }
     }
 
-    fn read_tdr(rb: &RegisterBlock) -> u32 {
+    fn read_basic_icr(rb: &BasicRegisterBlock) -> u32 {
+        // SAFETY: Stack-local mock register block owned exclusively by the test.
+        unsafe { core::ptr::read_volatile(rb.icr().as_ptr()) }
+    }
+
+    fn read_tdr(rb: &FullRegisterBlock) -> u32 {
+        // SAFETY: Stack-local mock register block owned exclusively by the test.
+        unsafe { core::ptr::read_volatile(rb.tdr().as_ptr()) }
+    }
+
+    fn read_basic_tdr(rb: &BasicRegisterBlock) -> u32 {
         // SAFETY: Stack-local mock register block owned exclusively by the test.
         unsafe { core::ptr::read_volatile(rb.tdr().as_ptr()) }
     }
@@ -1862,57 +2155,57 @@ mod test {
     fn test_compute_baud_rm0444_examples() {
         // RM0444 §33.5.7 Example 1: 8 MHz, 9600 baud.
         assert_eq!(
-            compute_baud(HertzU32::MHz(8), 9_600, Oversampling::By16, false),
-            Ok((PRESCALER::Div1, 0x0341))
+            compute_brr_div1(HertzU32::MHz(8), 9_600, Oversampling::By16),
+            Ok(0x0341)
         );
         assert_eq!(
-            compute_baud(HertzU32::MHz(8), 9_600, Oversampling::By8, false),
-            Ok((PRESCALER::Div1, 0x0681))
+            compute_brr_div1(HertzU32::MHz(8), 9_600, Oversampling::By8),
+            Ok(0x0681)
         );
 
         // RM0444 §33.5.7 Example 2: 48 MHz, 921.6 kbaud.
         assert_eq!(
-            compute_baud(HertzU32::MHz(48), 921_600, Oversampling::By16, false),
-            Ok((PRESCALER::Div1, 0x0034))
+            compute_brr_div1(HertzU32::MHz(48), 921_600, Oversampling::By16),
+            Ok(0x0034)
         );
         assert_eq!(
-            compute_baud(HertzU32::MHz(48), 921_600, Oversampling::By8, false),
-            Ok((PRESCALER::Div1, 0x0064))
+            compute_brr_div1(HertzU32::MHz(48), 921_600, Oversampling::By8),
+            Ok(0x0064)
         );
     }
 
     #[test]
     fn test_compute_baud_common_rates_and_prescaler() {
         assert_eq!(
-            compute_baud(HertzU32::MHz(16), 115_200, Oversampling::By16, false),
-            Ok((PRESCALER::Div1, 139))
+            compute_brr_div1(HertzU32::MHz(16), 115_200, Oversampling::By16),
+            Ok(139)
         );
         assert_eq!(
-            compute_baud(HertzU32::MHz(16), 230_400, Oversampling::By16, false),
-            Ok((PRESCALER::Div1, 69))
+            compute_brr_div1(HertzU32::MHz(16), 230_400, Oversampling::By16),
+            Ok(69)
         );
         assert_eq!(
-            compute_baud(HertzU32::MHz(64), 115_200, Oversampling::By16, true),
+            compute_baud(HertzU32::MHz(64), 115_200, Oversampling::By16),
             Ok((PRESCALER::Div1, 556))
         );
 
         // 64 MHz / 300 = 213_333 > 65535 -> needs Div4 (64 MHz / 4 / 300 = 53_333).
         assert_eq!(
-            compute_baud(HertzU32::MHz(64), 300, Oversampling::By16, false),
+            compute_brr_div1(HertzU32::MHz(64), 300, Oversampling::By16),
             Err(ConfigError::BaudRateOutOfRange)
         );
         assert_eq!(
-            compute_baud(HertzU32::MHz(64), 300, Oversampling::By16, true),
+            compute_baud(HertzU32::MHz(64), 300, Oversampling::By16),
             Ok((PRESCALER::Div4, 53_333))
         );
 
         assert_eq!(
-            compute_baud(HertzU32::MHz(16), 0, Oversampling::By16, true),
+            compute_baud(HertzU32::MHz(16), 0, Oversampling::By16),
             Err(ConfigError::ZeroBaudRate)
         );
         // 16 MHz / 2_000_000 = 8 < 16.
         assert_eq!(
-            compute_baud(HertzU32::MHz(16), 2_000_000, Oversampling::By16, true),
+            compute_baud(HertzU32::MHz(16), 2_000_000, Oversampling::By16),
             Err(ConfigError::BaudRateOutOfRange)
         );
     }
@@ -1967,7 +2260,9 @@ mod test {
 
     #[test]
     fn test_configure_registers_full_and_basic() {
-        let rb = zeroed_rb();
+        use super::sealed::UsartRegs as _;
+
+        let rb = zeroed_full_rb();
         let cfg = Config::new(230_400)
             .data_bits(DataBits::Bits7)
             .parity(Parity::Odd)
@@ -1985,15 +2280,14 @@ mod test {
             .tx_threshold(TxFifoThreshold::Quarter)
             .rx_threshold(RxFifoThreshold::SevenEighths);
 
-        let params = InitParams {
+        let params = FullInitParams {
             prescaler: PRESCALER::Div2,
             brr: 0x1234,
             fifo: Some(fifo),
-            enable_presc: true,
             enable_te: true,
             enable_re: false,
         };
-        let mask = configure_registers(&rb, &cfg, &params);
+        let mask = configure_full_registers(&rb, &cfg, &params);
         assert_eq!(mask, 0x7F);
 
         let cr1 = rb.cr1().read();
@@ -2024,11 +2318,47 @@ mod test {
 
         assert!(rb.presc().read().prescaler().is_div2());
         assert_eq!(rb.brr().read().brr().bits(), 0x1234);
+
+        // Verify FullRegisterBlock::configure_basic disables FIFOEN.
+        let full_basic = zeroed_full_rb();
+        let mask = full_basic.configure_basic(&cfg, 0x0341, false, true);
+        assert_eq!(mask, 0x7F);
+        assert!(full_basic.cr1().read().fifoen().is_disabled());
+        assert!(full_basic.cr1().read().ue().is_enabled());
+        assert!(full_basic.cr1().read().te().is_disabled());
+        assert!(full_basic.cr1().read().re().is_enabled());
+        assert_eq!(full_basic.brr().read().brr().bits(), 0x0341);
+
+        // Verify BasicRegisterBlock (usart3 on G071, usart4 on G0B1) configures cleanly.
+        let basic = zeroed_basic_rb();
+        let mask = basic.configure_basic(&cfg, 0x008B, true, true);
+        assert_eq!(mask, 0x7F);
+        let bcr1 = basic.cr1().read();
+        assert!(bcr1.m1().is_m0());
+        assert!(bcr1.m0().is_bit8());
+        assert!(bcr1.pce().is_enabled());
+        assert!(bcr1.ps().is_odd());
+        assert!(bcr1.over8().is_oversampling8());
+        assert!(bcr1.ue().is_enabled());
+        assert!(bcr1.te().is_enabled());
+        assert!(bcr1.re().is_enabled());
+        let bcr2 = basic.cr2().read();
+        assert!(bcr2.stop().is_stop2());
+        assert!(bcr2.msbfirst().is_msb());
+        assert!(bcr2.swap().bit_is_set());
+        assert!(bcr2.txinv().bit_is_set());
+        assert!(bcr2.rxinv().bit_is_set());
+        assert!(bcr2.datainv().bit_is_set());
+        let bcr3 = basic.cr3().read();
+        assert!(bcr3.onebit().is_sample1());
+        assert!(bcr3.ovrdis().is_disabled());
+        assert!(bcr3.ddre().is_not_disabled());
+        assert_eq!(basic.brr().read().brr().bits(), 0x008B);
     }
 
     #[test]
     fn test_try_read_and_error_handling() {
-        let rb = zeroed_rb();
+        let rb = zeroed_full_rb();
         assert_eq!(try_read_reg(&rb, 0xFF), Ok(None));
 
         // Clean byte with 7-bit mask.
@@ -2052,11 +2382,25 @@ mod test {
 
         set_isr(&rb, ISR_RXNE | ISR_NE);
         assert_eq!(try_read_reg(&rb, 0xFF), Err(Error::Noise));
+
+        // Verify the same TX/RX/ICR paths on BasicRegisterBlock.
+        let basic = zeroed_basic_rb();
+        set_basic_isr(&basic, ISR_TXE);
+        assert!(try_write_reg(&basic, 0x5A));
+        assert_eq!(read_basic_tdr(&basic), 0x5A);
+
+        set_basic_isr(&basic, ISR_RXNE);
+        set_basic_rdr(&basic, 0xC3);
+        assert_eq!(try_read_reg(&basic, 0xFF), Ok(Some(0xC3)));
+
+        set_basic_isr(&basic, ISR_RXNE | ISR_FE | ISR_PE | ISR_NE);
+        assert_eq!(try_read_reg(&basic, 0xFF), Err(Error::Framing));
+        assert_eq!(read_basic_icr(&basic), ISR_FE | ISR_PE | ISR_NE);
     }
 
     #[test]
     fn test_write_and_read_slice_helpers() {
-        let rb = zeroed_rb();
+        let rb = zeroed_full_rb();
         assert_eq!(write_slice_reg(&rb, &[]), 0);
         assert!(!try_write_reg(&rb, 0x55));
 
@@ -2089,7 +2433,7 @@ mod test {
 
     #[test]
     fn test_interrupt_events() {
-        let rb = zeroed_rb();
+        let rb = zeroed_full_rb();
 
         for ev in [TxEvent::TxEmpty, TxEvent::TransferComplete] {
             assert!(!tx_is_listening_reg(&rb, ev));
@@ -2158,6 +2502,15 @@ mod test {
         assert_eq!(read_icr(&rb), ISR_PE);
         rx_unpend_reg(&rb, RxEvent::Error);
         assert_eq!(read_icr(&rb), ISR_ORE | ISR_FE | ISR_NE);
+
+        // Verify common event mask and clear helpers on BasicRegisterBlock.
+        let basic = zeroed_basic_rb();
+        tx_listen_reg(&basic, TxEvent::TxEmpty, true);
+        assert!(tx_is_listening_reg(&basic, TxEvent::TxEmpty));
+        rx_listen_reg(&basic, RxEvent::Error, true);
+        assert!(rx_is_listening_reg(&basic, RxEvent::Error));
+        rx_unpend_reg(&basic, RxEvent::Error);
+        assert_eq!(read_basic_icr(&basic), ISR_ORE | ISR_FE | ISR_NE);
     }
 
     #[test]
