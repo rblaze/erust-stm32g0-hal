@@ -183,17 +183,9 @@ macro_rules! low_power_timer {
                 $TIM::enable(rcc);
                 $TIM::reset(rcc);
 
-                // `LPTIM1` and `LPTIM2` define distinct PAC `PRESC` enums with identical variants.
-                self.timer.cfgr().modify(|_, w| match prescaler {
-                    LptimPrescaler::Div1 => w.presc().div1(),
-                    LptimPrescaler::Div2 => w.presc().div2(),
-                    LptimPrescaler::Div4 => w.presc().div4(),
-                    LptimPrescaler::Div8 => w.presc().div8(),
-                    LptimPrescaler::Div16 => w.presc().div16(),
-                    LptimPrescaler::Div32 => w.presc().div32(),
-                    LptimPrescaler::Div64 => w.presc().div64(),
-                    LptimPrescaler::Div128 => w.presc().div128(),
-                });
+                self.timer
+                    .cfgr()
+                    .modify(|_, w| w.presc().variant(prescaler));
 
                 let enable_delay_cycles =
                     enable_delay_sysclk_cycles(clock, prescaler, rcc.pclk(), rcc.sysclk());
